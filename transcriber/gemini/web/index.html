@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Urdu English Transcriber</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff; --text: #16191d; --muted: #6b7280; --line: #e5e7eb;
+    --accent: #0b6b4f; --accent-soft: #e6f3ee; --rec: #d92d20; --rec-soft: #fde8e7; --pending: #9ca3af;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1215; --card: #171b20; --text: #e8eaed; --muted: #9aa3ad; --line: #2a3038;
+      --accent: #3ccf9a; --accent-soft: #15322a; --rec: #ff5a4d; --rec-soft: #3a1a18; --pending: #6b7280;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 16px 48px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 24px; font-size: 14px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 24px; }
+
+  .recorder { display: flex; flex-direction: column; align-items: center; gap: 14px; }
+  #rec { width: 96px; height: 96px; border-radius: 50%; border: 0; cursor: pointer; background: var(--rec);
+         display: grid; place-items: center; box-shadow: 0 0 0 0 var(--rec-soft); transition: transform .1s, box-shadow .2s; }
+  #rec:hover { transform: scale(1.04); }
+  #rec:active { transform: scale(.97); }
+  #rec .dot { width: 34px; height: 34px; border-radius: 50%; background: #fff; transition: border-radius .2s, width .2s, height .2s; }
+  #rec.on { box-shadow: 0 0 0 12px var(--rec-soft); }
+  #rec.on .dot { width: 28px; height: 28px; border-radius: 6px; }
+  #rec:disabled { opacity: .5; cursor: default; }
+  #state { font-weight: 600; min-height: 24px; }
+  #timer { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 14px; }
+  .meter { width: min(320px, 100%); height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }
+  .meter i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .08s; }
+
+  .script { display: flex; gap: 0; margin-top: 20px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; width: fit-content; }
+  .script label { padding: 8px 14px; cursor: pointer; font-size: 14px; }
+  .script input { position: absolute; opacity: 0; width: 1px; }
+  .script input:checked + span { color: var(--accent); font-weight: 600; }
+  .script label:has(input:checked) { background: var(--accent-soft); }
+  .script input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .line p[dir=rtl] { font-size: 21px; line-height: 1.9; font-family: "Noto Nastaliq Urdu", "Geeza Pro", serif; text-align: right; }
+  .vocab { margin-top: 20px; display: flex; flex-direction: column; gap: 6px; }
+  .vocab label { font-size: 13px; color: var(--muted); }
+  input { width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font: inherit; }
+
+  .bar { display: flex; justify-content: space-between; align-items: center; margin: 28px 0 10px; gap: 8px; flex-wrap: wrap; }
+  .bar h2 { font-size: 16px; margin: 0; }
+  .actions { display: flex; gap: 8px; }
+  .actions button { border: 1px solid var(--line); background: var(--card); color: var(--text); border-radius: 8px; padding: 6px 12px; font: inherit; font-size: 14px; cursor: pointer; }
+  .actions button:hover { border-color: var(--accent); }
+
+  #out { min-height: 160px; }
+  #out:empty::before { content: "Press the red button and start speaking: English, Urdu, or both. Each phrase appears here a moment after you pause."; color: var(--muted); }
+  .line { display: flex; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+  .line:last-child { border-bottom: 0; }
+  .line time { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; padding-top: 3px; min-width: 44px; }
+  .line p { margin: 0; font-size: 18px; }
+  .line.pending p { color: var(--pending); font-style: italic; }
+  .line.empty p { color: var(--pending); font-size: 14px; }
+  .line small { display: block; color: var(--muted); font-size: 12px; }
+  .err { color: var(--rec); font-size: 14px; margin-top: 12px; text-align: center; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Urdu + English Transcriber</h1>
+  <p class="sub">Google Gemini 3.5 Transcribe: each phrase is sent to Google to be transcribed. If Gemini is unavailable, the local Whisper model on this Mac takes over.</p>
+
+  <section class="card">
+    <div class="recorder">
+      <button id="rec" aria-label="Start recording"><span class="dot"></span></button>
+      <div id="state">Ready</div>
+      <div class="meter" aria-hidden="true"><i id="level"></i></div>
+      <div id="timer">0:00</div>
+    </div>
+    <div class="script" role="radiogroup" aria-label="How to write Urdu">
+      <label><input type="radio" name="script" value="roman" checked><span>Roman Urdu + English</span></label>
+      <label><input type="radio" name="script" value="urdu"><span>اردو script</span></label>
+    </div>
+    <div class="vocab">
+      <label for="vocab">Names or words to spell your way (optional, comma separated)</label>
+      <input id="vocab" placeholder="e.g. Zaryab, Gulberg, UBL (leave empty unless needed)">
+    </div>
+    <div class="err" id="err" hidden></div>
+  </section>
+
+  <div class="bar">
+    <h2>Transcript</h2>
+    <div class="actions">
+      <button id="copy">Copy</button>
+      <button id="save">Download .txt</button>
+      <button id="clear">Clear</button>
+    </div>
+  </div>
+  <section class="card" id="out" aria-live="polite"></section>
+</main>
+
+<script>
+/* ---------- Mic capture: AudioWorklet posts raw samples at the device rate ---------- */
+const WORKLET = `registerProcessor('tap', class extends AudioWorkletProcessor {
+  process(inputs) { const c = inputs[0] && inputs[0][0]; if (c) this.port.postMessage(c.slice(0)); return true; }
+});`;
+
+const RATE = 16000, FRAME = 480;               // 30 ms frames at 16 kHz
+const END_SILENCE = 1.0, MAX_PHRASE = 30, PRE_ROLL = 0.3, MIN_VOICED = 0.3;
+const $ = id => document.getElementById(id);
+const ui = { rec: $('rec'), state: $('state'), level: $('level'), timer: $('timer'), out: $('out'), err: $('err'), vocab: $('vocab') };
+
+try { ui.vocab.value = localStorage.getItem('vocab') || ''; } catch {}
+ui.vocab.oninput = () => { try { localStorage.setItem('vocab', ui.vocab.value); } catch {} };
+
+const scriptNow = () => document.querySelector('input[name=script]:checked').value;
+try { const s = localStorage.getItem('script'); if (s) document.querySelector(`input[name=script][value=${s}]`).checked = true; } catch {}
+document.querySelectorAll('input[name=script]').forEach(r => r.onchange = () => { try { localStorage.setItem('script', scriptNow()); } catch {} });
+
+let rec = null;   // { ctx, stream, node, started, tick }
+
+/* Phrase splitter: loudness against a running noise floor (same as stt/live.py). */
+function makeSplitter(onPhrase) {
+  let noise = 0.003, pre = [], buf = [], speaking = false, quiet = 0;
+  const preN = Math.round(PRE_ROLL * RATE / FRAME);
+  const finish = () => {
+    const secs = buf.length * FRAME / RATE, voiced = secs - quiet * FRAME / RATE;
+    if (voiced >= MIN_VOICED) onPhrase(concat(buf));
+    buf = []; pre = []; speaking = false; quiet = 0;
+  };
+  return {
+    feed(frame) {
+      let e = 0; for (const x of frame) e += x * x;
+      const rms = Math.sqrt(e / frame.length);
+      ui.level.style.width = Math.min(100, rms * 900) + '%';
+      const loud = rms > Math.max(0.005, noise * 3);          // quiet voices count too; noise raises the bar
+      if (!speaking) {
+        noise = 0.95 * noise + 0.05 * Math.min(rms, 0.05);
+        pre.push(frame); if (pre.length > preN) pre.shift();
+        if (loud) { speaking = true; buf = [...pre]; quiet = 0; }
+        return;
+      }
+      buf.push(frame);
+      quiet = loud ? 0 : quiet + 1;
+      if (quiet * FRAME / RATE >= END_SILENCE || buf.length * FRAME / RATE >= MAX_PHRASE) finish();
+    },
+    flush() { if (speaking) finish(); },
+    get speaking() { return speaking; }
+  };
+}
+const concat = list => { const out = new Float32Array(list.reduce((n, a) => n + a.length, 0)); let o = 0; for (const a of list) { out.set(a, o); o += a.length; } return out; };
+
+/* Device rate (usually 48 kHz) -> 16 kHz: light averaging, then interpolation. */
+function makeResampler(rateIn) {
+  const step = rateIn / RATE, k = Math.max(1, Math.round(step));
+  let carry = new Float32Array(0), pos = 0, frame = new Float32Array(FRAME), n = 0;
+  return (chunk, emit) => {
+    const x = new Float32Array(carry.length + chunk.length); x.set(carry); x.set(chunk, carry.length);
+    for (; pos + k < x.length; pos += step) {
+      const i = Math.floor(pos), f = pos - i;
+      let a = 0, b = 0;
+      for (let j = 0; j < k; j++) { a += x[Math.min(i + j, x.length - 1)]; b += x[Math.min(i + 1 + j, x.length - 1)]; }
+      frame[n++] = (a * (1 - f) + b * f) / k;
+      if (n === FRAME) { emit(frame); frame = new Float32Array(FRAME); n = 0; }
+    }
+    const keep = Math.floor(pos);
+    carry = x.slice(keep); pos -= keep;
+  };
+}
+
+/* ---------- Sending phrases (in parallel; each result goes into its own line, in order) ---------- */
+async function send(audio, at) {
+  const line = addLine(at, 'Transcribing…', 'pending');
+  const pcm = new Int16Array(audio.length);
+  for (let i = 0; i < audio.length; i++) { const s = Math.max(-1, Math.min(1, audio[i])); pcm[i] = s < 0 ? s * 32768 : s * 32767; }
+  const q = `script=${scriptNow()}&vocab=${encodeURIComponent(ui.vocab.value)}`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const r = await fetch('/api/transcribe?' + q, { method: 'POST', body: pcm.buffer });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || r.status);
+      if (j.text) setLine(line, j.text, '', `${j.seconds}s of speech · ${j.took}s · ${j.engine}`);
+      else setLine(line, '(no speech recognised: try speaking a little louder)', 'empty');
+      return;
+    } catch (e) {
+      if (attempt) setLine(line, 'Could not transcribe: ' + e.message, 'empty');
+      else await new Promise(r => setTimeout(r, 800));
+    }
+  }
+}
+
+function addLine(at, text, cls) {
+  const d = document.createElement('div');
+  d.className = 'line ' + cls;
+  d.innerHTML = '<time></time><div><p></p><small></small></div>';
+  d.querySelector('time').textContent = fmt(at);
+  d.querySelector('p').textContent = text;
+  ui.out.appendChild(d);
+  d.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  return d;
+}
+function setLine(d, text, cls, meta = '') {
+  d.className = 'line ' + cls;
+  const p = d.querySelector('p');
+  p.textContent = text;
+  p.dir = /[\u0600-\u06FF]/.test(text) ? 'rtl' : 'auto';
+  d.querySelector('small').textContent = meta;
+}
+const fmt = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+
+/* ---------- Record button ---------- */
+async function start() {
+  ui.err.hidden = true;
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  } catch (e) {
+    ui.err.textContent = 'Microphone access was blocked. Allow it from the address bar (and in System Settings → Privacy → Microphone for your browser), then try again.';
+    ui.err.hidden = false;
+    return;
+  }
+  const ctx = new AudioContext();
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' })));
+  const src = ctx.createMediaStreamSource(stream), node = new AudioWorkletNode(ctx, 'tap');
+  const started = performance.now(), resample = makeResampler(ctx.sampleRate);
+  const splitter = makeSplitter(audio => send(audio, (performance.now() - started) / 1000 - audio.length / RATE));
+  node.port.onmessage = ({ data }) => resample(data, f => splitter.feed(f));
+  src.connect(node);
+  const tick = setInterval(() => {
+    ui.timer.textContent = fmt((performance.now() - started) / 1000);
+    ui.state.textContent = splitter.speaking ? 'Hearing you…' : 'Listening — speak any time';
+  }, 100);
+  rec = { ctx, stream, node, src, splitter, tick };
+  ui.rec.classList.add('on');
+  ui.rec.setAttribute('aria-label', 'Stop recording');
+}
+
+function stop() {
+  const r = rec; rec = null;
+  r.splitter.flush();                           // send whatever was being said
+  clearInterval(r.tick);
+  r.src.disconnect(); r.node.disconnect();
+  r.stream.getTracks().forEach(t => t.stop());
+  r.ctx.close();
+  ui.rec.classList.remove('on');
+  ui.rec.setAttribute('aria-label', 'Start recording');
+  ui.state.textContent = 'Stopped';
+  ui.level.style.width = '0';
+}
+
+ui.rec.onclick = () => (rec ? stop() : start());
+document.addEventListener('keydown', e => {        // space bar = record / stop
+  if (e.code === 'Space' && e.target === document.body) { e.preventDefault(); ui.rec.click(); }
+});
+
+/* ---------- Transcript actions ---------- */
+const allText = () => [...ui.out.querySelectorAll('.line:not(.pending):not(.empty) p')].map(p => p.textContent).join('\n');
+$('copy').onclick = async () => { await navigator.clipboard.writeText(allText()); $('copy').textContent = 'Copied'; setTimeout(() => $('copy').textContent = 'Copy', 1200); };
+$('save').onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([allText() + '\n'], { type: 'text/plain' }));
+  a.download = 'transcript-' + new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-') + '.txt';
+  a.click();
+};
+$('clear').onclick = () => { ui.out.innerHTML = ''; };
+</script>
+</body>
+</html>

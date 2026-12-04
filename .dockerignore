@@ -1,0 +1,14 @@
+.env
+.env.*
+node_modules
+.backups
+.claude
+debug-clips
+docs
+history.md
+*Chat History.md
+.DS_Store
+transcriber/whisper
+transcriber/gemini/testsets
+transcriber/gemini/results
+__pycache__

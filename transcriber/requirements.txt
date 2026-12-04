@@ -1,0 +1,3 @@
+# Speech recognition, main transcriber (gemini/): Gemini 3.5 Transcribe over the
+# network; numpy is only for the speech check. Installed by start.command on first run.
+numpy
