@@ -29,6 +29,14 @@
 import { Web } from './web-agent.js';
 import { commonSpelling, spelledName, soundsLike } from './names.js';
 
+// On the home page there is no form yet: Ayesha talks with the customer as UBL's
+// assistant, and when they want an account she opens the form on this same page
+// (no reload, so the call, mic and avatar carry on) and fills it with them.
+const HOME = !document.getElementById('screen');
+// Inside the UBL chat widget (embed.html in its iframe): no launcher, the panel is the page,
+// and a tap starts her (the browser wants a tap inside the frame for sound and the mic).
+const EMBED = document.body.classList.contains('ay-embed');
+
 /* ============================== UI ============================== */
 const ICON = {
   wave: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="10" width="2.4" height="4" rx="1.2"/><rect x="7" y="7" width="2.4" height="10" rx="1.2"/><rect x="11" y="4" width="2.4" height="16" rx="1.2"/><rect x="15" y="7" width="2.4" height="10" rx="1.2"/><rect x="19" y="10" width="2.4" height="4" rx="1.2"/></svg>',
@@ -42,7 +50,7 @@ const ICON = {
 
 document.body.insertAdjacentHTML('beforeend', `
 <div class="ay-launcher" id="ayLauncher">
-  <div class="ay-greet">Hi, I'm Ayesha, UBL's account opening guide. How can I help you today?</div>
+  <div class="ay-greet">${HOME ? "Hi, I'm Ayesha, UBL's digital assistant. Tap to talk to me." : "Hi, I'm Ayesha, UBL's account opening guide. How can I help you today?"}</div>
   <div class="ay-card">
     <button class="ay-thumb" id="ayOpen" aria-label="Talk to Ayesha"><img src="assets/avatar/lemonslice.jpg" alt="Ayesha"></button>
     <form class="ay-card-body" id="ayQuick" autocomplete="off">
@@ -51,6 +59,7 @@ document.body.insertAdjacentHTML('beforeend', `
     </form>
   </div>
 </div>
+<button type="button" class="ay-fmic" id="ayFloatMic" aria-pressed="true">${ICON.mic}<span>Mic on</span></button>
 <aside class="ay-panel" id="ayPanel" aria-label="Ayesha assistant">
   <div class="ay-stage" id="ayStage">
     <img class="ay-photo" src="assets/avatar/lemonslice.jpg" alt="">
@@ -64,8 +73,11 @@ document.body.insertAdjacentHTML('beforeend', `
     </div>
     <div class="ay-status" id="ayStatus"><i></i><span>Offline</span></div>
     <div class="ay-name"><b>Ayesha</b><small>UBL Digital Assistant</small></div>
+    ${EMBED ? `<button type="button" class="ay-start" id="ayStart">${ICON.wave}<span>Tap to talk to Ayesha</span><small>Video and voice, in English or Urdu</small></button>` : ''}
   </div>
   <div class="ay-chat" id="ayChat"></div>
+  <div class="ay-case" id="ayCase" hidden></div>
+  <div class="ay-chips" id="ayChips" hidden></div>
   <form class="ay-input" id="ayForm" autocomplete="off">
     <input id="ayText" placeholder="Type your message…" aria-label="Message">
     <button type="submit" class="ay-send" aria-label="Send">${ICON.send}</button>
@@ -77,7 +89,7 @@ const $ = id => document.getElementById(id);
 const ui = {
   launcher: $('ayLauncher'), stage: $('ayStage'), loading: $('ayLoading'),
   faceVideo: $('ayFaceVideo'), faceAudio: $('ayFaceAudio'), voiceOut: $('ayVoice'),
-  status: $('ayStatus'), chat: $('ayChat'), text: $('ayText'), mic: $('ayMic'), spk: $('aySpk')
+  status: $('ayStatus'), chat: $('ayChat'), text: $('ayText'), mic: $('ayMic'), spk: $('aySpk'), fmic: $('ayFloatMic'), chips: $('ayChips')
 };
 
 function setStatus(kind, label) {
@@ -167,11 +179,82 @@ function reviewCard(section, rows) {
   ui.chat.scrollTop = ui.chat.scrollHeight;
 }
 
+/* ================ Forms beside the widget (embed) ================ */
+// Inside the UBL chat widget, a form (account opening, complaint, callback,
+// card application) opens on the website BESIDE the widget: the widget shows
+// side-form.html in a frame named "ayesha-side", and Ayesha works it from here
+// with her own cursor (same site: this frame can reach that one). Where there
+// is no room (phones) or the widget is an older build, the form stays inside
+// this frame as before.
+const side = { win: null, kind: '' };
+const fromWidget = new Set();
+addEventListener('message', e => {
+  if (e.source !== parent || !e.data?.ayesha) return;
+  fromWidget.forEach(fn => fn(e.data));
+  if (e.data.ayesha === 'side-closed' && side.win) sideClosedByCustomer();
+});
+const widgetSays = (what, ms) => new Promise(resolve => {
+  const t = setTimeout(() => { fromWidget.delete(fn); resolve(null); }, ms);
+  const fn = d => { if (what.includes(d.ayesha)) { clearTimeout(t); fromWidget.delete(fn); resolve(d); } };
+  fromWidget.add(fn);
+});
+async function openSide(kind, extra = '') {
+  if (!EMBED || parent === window) return false;
+  if (side.win && side.kind === kind) return true;
+  const url = new URL(`side-form.html?kind=${kind}${extra}`, location.href).href;
+  const answer = widgetSays(['side-opened', 'side-unavailable'], 1500);
+  parent.postMessage({ ayesha: 'side-open', kind, url }, '*');
+  if ((await answer)?.ayesha !== 'side-opened') return false;
+  for (let i = 0; i < 80; i++) {                     // until the page beside the widget has drawn its form
+    try {
+      const w = parent.frames['ayesha-side'];
+      if (w?.__ayReady && w.document.body.dataset.kind === kind) {
+        side.win = w; side.kind = kind;
+        Web.attach(w);
+        ['click', 'input'].forEach(type => w.document.addEventListener(type, onManualActivity, true));
+        return true;
+      }
+    } catch { /* not loaded yet */ }
+    await new Promise(r => setTimeout(r, 100));
+  }
+  parent.postMessage({ ayesha: 'side-close' }, '*');
+  return false;
+}
+function closeSide() {
+  if (!side.win) return;
+  side.win = null; side.kind = '';
+  Web.attach(window);
+  parent.postMessage({ ayesha: 'side-close' }, '*');
+}
+// The customer closed the form beside the widget (its X).
+function sideClosedByCustomer() {
+  side.win = null; side.kind = '';
+  Web.attach(window);
+  if (!conv.active) return;
+  conv.turnId++; stopAudio(); sttReset(); conv.hushed = false;
+  formOpen = false; formSide = false;
+  Object.assign(caseFlow, { on: false, stage: '', asked: null }); caseCard();
+  conv.mode = ''; conv.askedKey = null; conv.queue = []; conv.pending = null;
+  conv.busy = true;
+  talk(T().sideClosed).finally(async () => { await doneSpeaking(); becomeFree(); });
+}
+
 /* ======================== Audio engine ======================== */
 // The page's own audio engine: microphone capture, and playing her voice
 // directly if the realistic face is unavailable. Created on the first click
 // (browsers only allow audio after the user interacts).
-let audioCtx = null, outGain = null, voiceBus = null, outMeter = null;
+let audioCtx = null, outGain = null, voiceBus = null, outMeter = null, avatarBus = null;
+// Lip sync: with the video on, the voice heard is the AVATAR's own audio, made
+// together with its lips (so they can't drift apart). The page's copy still
+// plays, silently, so the page knows when she is talking. ?voice=page = old way.
+const AVATAR_VOICE = new URLSearchParams(location.search).get('voice') !== 'page';
+const avatarVoice = () => AVATAR_VOICE && bey.active && bey.meter && !sync.localNow;
+function setVoiceLevels(ducked = false) {
+  if (!audioCtx) return;
+  const t = audioCtx.currentTime, level = ducked ? 0.06 : 1;
+  voiceBus?.gain.setTargetAtTime(avatarVoice() ? 0 : level, t, 0.03);
+  avatarBus?.gain.setTargetAtTime(avatarVoice() ? level : 0, t, 0.03);
+}
 function audio() {
   if (!audioCtx) {
     audioCtx = new AudioContext();
@@ -311,6 +394,9 @@ function startBey() {
           if (track.kind === 'video') {
             try { pub.setVideoQuality(QUALITY.HIGH); } catch { }
             track.attach(ui.faceVideo); watchVideo(track, room, pub); resolve();
+            ui.faceVideo.addEventListener('loadedmetadata', () => {
+              if (ui.faceVideo.videoWidth) ui.stage.style.setProperty('--ay-ar', ui.faceVideo.videoWidth / ui.faceVideo.videoHeight);
+            });
           }
           else {
             track.attach(ui.faceAudio);
@@ -430,8 +516,9 @@ function beyEnded(room) {
   if (room && bey.room !== room) return;
   if (room) endAvatarSession();
   const wasActive = bey.active;
-  Object.assign(bey, { room: null, ready: false, active: false, talking: false, writer: null, startedAt: 0 });
+  Object.assign(bey, { room: null, ready: false, active: false, talking: false, writer: null, startedAt: 0, meter: false });
   ui.stage.classList.remove('face');
+  setVoiceLevels();                                  // the page's own copy is heard again
   // Session ended mid-conversation: she carries on by voice (with her photo); try the video again shortly.
   if (wasActive && conv.active) setTimeout(() => { if (conv.active && !bey.active) startFace(); }, 5000);
 }
@@ -479,7 +566,13 @@ function watchAvatarSound(track) {
   Object.assign(bey, { meter: false, soundOn: 0 });
   try {
     const ctx = audio(), node = ctx.createAnalyser(), buf = new Float32Array(512);
-    ctx.createMediaStreamSource(new MediaStream([track.mediaStreamTrack])).connect(node);
+    const src = ctx.createMediaStreamSource(new MediaStream([track.mediaStreamTrack]));
+    src.connect(node);
+    try { avatarBus?.disconnect(); } catch { }
+    avatarBus = ctx.createGain();                    // her voice from the avatar, in step with its lips
+    avatarBus.gain.value = 0;
+    src.connect(avatarBus);
+    avatarBus.connect(outGain);                       // → speakers, via the echo-cancelled loop
     let on = false, quiet = 0;
     avatarMeter = setInterval(() => {
       node.getFloatTimeDomainData(buf);
@@ -490,6 +583,7 @@ function watchAvatarSound(track) {
       else if (on && quiet >= 15) on = false;
     }, 20);
     bey.meter = true;
+    setVoiceLevels();
   } catch (e) { console.warn('[ayesha] avatar meter failed', e); }
 }
 
@@ -498,6 +592,7 @@ function faceOn() {
   if (!bey.ready || bey.active) return;
   bey.active = true;
   ui.stage.classList.add('face');
+  setVoiceLevels();
 }
 
 // Ask the LemonSlice avatar to wave. Its "ls.action" messages are documented for
@@ -606,7 +701,8 @@ const usualDelay = () => {
 function hold(pcm) {
   sync.held.push(pcm);
   if (sync.state === 'waiting') return;
-  Object.assign(sync, { state: 'waiting', since: performance.now(), ended: false, guessedSince: 0 });
+  Object.assign(sync, { state: 'waiting', since: performance.now(), ended: false, guessedSince: 0, localNow: false });
+  setVoiceLevels(ducking);
   sync.timer = setInterval(() => {
     const waited = performance.now() - sync.since;
     // LemonSlice: play her voice the moment the avatar's own sound starts. Its
@@ -646,8 +742,11 @@ function skipLeadingSilence() {
 function release(delay, how, waited) {
   clearInterval(sync.timer);
   sync.last = { how, waitedMs: Math.round(waited) };
+  // The avatar made no sound for this sentence: let the page's copy be heard instead of silence.
+  if (how !== 'avatar sound' && bey.provider === 'lemonslice') { sync.localNow = true; setVoiceLevels(ducking); }
   if (bey.waveDue) wave();                            // with the first words of the greeting
   console.debug('[sync] voice released ' + JSON.stringify(sync.last));
+  fetch('/api/video-stats', { method: 'POST', body: JSON.stringify({ sync: sync.last }) }).catch(() => { });   // timing log: how long her voice waited for the lips
   const at = audio().currentTime + delay;
   sync.held.forEach((c, i) => schedule(c, i ? undefined : at));
   sync.held = [];
@@ -669,6 +768,7 @@ function stopAudio() {
   if (voiceBus) {                                    // anything still queued from before can never be heard
     voiceBus.disconnect();
     voiceBus = audioCtx.createGain();
+    voiceBus.gain.value = avatarVoice() ? 0 : 1;
     voiceBus.connect(outGain);
   }
   if (bey.active) beyClear();                        // her lips stop too
@@ -678,8 +778,10 @@ function stopAudio() {
 }
 
 // Turn her voice down (customer may be starting to speak) or back up.
+let ducking = false;
 function duck(on) {
-  if (voiceBus) voiceBus.gain.setTargetAtTime(on ? 0.06 : 1, audioCtx.currentTime, 0.03);   // near-silent: the overlap ends sooner
+  ducking = on;
+  setVoiceLevels(on);                                // near-silent: the overlap ends sooner
 }
 
 let muted = false;
@@ -703,7 +805,7 @@ function voiceFor(text, background = false, persist = FIXED.has(text)) {
   if (voice.has(text)) return voice.get(text);
   const entry = { chunks: [], listeners: new Set(), samples: 0, finished: false };
   entry.done = (async () => {
-    const r = await fetch('/api/speak', { method: 'POST', body: JSON.stringify({ text, persist, background }) });
+    const r = await fetch('/api/speak', { method: 'POST', body: JSON.stringify({ text, persist, background, lang: background ? undefined : conv.lang }) });
     if (!r.ok) throw Object.assign(new Error('voice ' + r.status), { status: r.status, quota: !!(await r.json().catch(() => ({}))).quota });
     const reader = r.body.getReader();
     let carry = null;                                 // odd byte split across network chunks
@@ -755,20 +857,44 @@ async function speakText(text, gen) {
   }
 }
 
-// Say something: one chat bubble, spoken as ONE clip. Short bits like
+// Say something: one chat bubble. Short bits like
 // "Thank you." are never voiced alone: a second of speech is too little for
 // the voice guard to prove it is Ayesha's voice. A clip made only of
 // standard sentences is saved on the server's disk once it passes the check.
 const spoken = parts => parts.join(' ');
+
+// A new answer (not a standard sentence, which is already saved and plays at
+// once) is voiced a sentence at a time: the server only sends a clip once all
+// of it has passed the voice check, so a whole answer made as one clip kept
+// her silent until the last sentence was made. All pieces are requested at
+// once; she starts with the first while the rest are made. Pieces of fewer
+// than 6 words join the next one, as a second of speech is too little to check.
+function speechPieces(text) {
+  const out = [];
+  let cur = '';
+  for (const s of text.split(/(?<=[.?!])\s+/)) {
+    cur = cur ? cur + ' ' + s : s;
+    if (cur.split(/\s+/).length >= 6) { out.push(cur); cur = ''; }
+  }
+  if (cur) out.length ? out[out.length - 1] += ' ' + cur : out.push(cur);
+  // She waits for the whole first piece, so a long first sentence is split at
+  // its first comma (a natural pause) when both halves have 6 words or more.
+  const m = out[0].length > 90 && out[0].match(/^((?:\S+\s+){5,}?\S+,)\s+(.*)$/);
+  if (m && m[2].split(/\s+/).length >= 6) out.splice(0, 1, m[1], m[2]);
+  return out;
+}
+
 async function say(...parts) {
   parts = parts.map(p => String(p || '').trim()).filter(Boolean);
   if (!parts.length || conv.hushed) return;           // interrupted: the customer has the floor this turn
   if (bey.ready && !bey.active) faceOn();             // the video is ready: it speaks from this sentence on
   const text = spoken(parts);
   bubble('ay-agent', text);
-  voiceFor(text, false, parts.every(p => FIXED.has(p)));
+  const fixed = parts.every(p => FIXED.has(p));
+  const pieces = fixed || voice.has(text) ? [text] : speechPieces(text);
+  pieces.forEach(p => voiceFor(p, false, fixed));
   const gen = speechGen;
-  try { await speakText(text, gen); } catch (e) {
+  try { for (const p of pieces) { if (gen !== speechGen) break; await speakText(p, gen); } } catch (e) {
     console.warn('[ayesha] voice failed', e);
     if (e.quota && !say.quotaNoted) {                 // say once why she has gone quiet
       say.quotaNoted = true;
@@ -787,7 +913,14 @@ const doneSpeaking = () => new Promise(r => { const t = setInterval(() => { if (
 // She speaks whichever language the customer last spoke in (conv.lang).
 const TEXT = {
   en: {
-    greeting: "Hello, I'm Ayesha from UBL. I'll fill in this form for you as we talk. You can speak to me in English or Urdu.",
+    greeting: "Hello, I'm Ayesha from UBL. You can speak to me in English or Urdu.",
+    homeGreeting: "Hello, I'm Ayesha from UBL. I can tell you about our accounts and services, or open an account for you right now. You can speak to me in English or Urdu. How can I help?",
+    openingForm: "Sure. I've opened the account form.",
+    chooseFill: 'Would you like me to fill in the form for you as we talk, or would you prefer to enter your details yourself on the screen?',
+    fillForYou: "Great, I'll fill it in for you as we talk.",
+    selfFill: 'Sure, please enter your details on the screen. Whenever you need help, just say help me, or tap Help me fill.',
+    homeHelp: 'I can tell you about UBL accounts, or open one for you. What would you like to do?',
+    sideClosed: "No problem, I've closed the form. What else can I help you with?",
     acks: ['Thank you.', 'Great.', 'Got it.', 'Perfect.'],
     great: 'Great.',
     sure: 'Sure.',
@@ -854,7 +987,14 @@ const TEXT = {
     }
   },
   ur: {
-    greeting: "Assalam o Alaikum, main Ayesha hoon, UBL se. Main baat karte hue aap ka form bhar doongi. Aap mujh se Urdu ya English mein baat kar sakte hain.",
+    greeting: "Assalam o Alaikum, main Ayesha hoon, UBL se. Aap mujh se Urdu ya English mein baat kar sakte hain.",
+    homeGreeting: "Assalam o Alaikum, main Ayesha hoon, UBL se. Main aap ko hamare accounts aur services ke baare mein bata sakti hoon, ya abhi aap ka account khol sakti hoon. Aap Urdu ya English mein baat kar sakte hain. Main aap ki kya madad karoon?",
+    openingForm: "Ji zaroor. Main ne account form khol diya hai.",
+    chooseFill: 'Kya main baat karte hue aap ka form bhar doon, ya aap apni details khud screen par bharna chahenge?',
+    fillForYou: 'Bohat acha, main baat karte hue aap ka form bhar doongi.',
+    selfFill: 'Ji zaroor, apni details screen par khud bhar dijiye. Jab bhi madad chahiye ho, bas "madad" keh dijiye, ya Help me fill dabayein.',
+    homeHelp: 'Main aap ko UBL accounts ke baare mein bata sakti hoon, ya account khol sakti hoon. Aap kya karna chahenge?',
+    sideClosed: 'Koi baat nahi, main ne form band kar diya hai. Main aur kya madad kar sakti hoon?',
     acks: ['Shukriya.', 'Bohat acha.', 'Theek hai.', 'Ji, samajh gayi.'],
     great: 'Bohat acha.',
     sure: 'Ji zaroor.',
@@ -977,7 +1117,7 @@ function friendlyError(f, err) {
 const NLU_SCHEMA = {
   type: 'OBJECT',
   properties: {
-    intent: { type: 'STRING', enum: ['answer', 'yes', 'no', 'question', 'change', 'back', 'repeat', 'skip', 'done', 'resume', 'other'] },
+    intent: { type: 'STRING', enum: ['answer', 'yes', 'no', 'question', 'change', 'back', 'repeat', 'skip', 'done', 'resume', 'self', 'other'] },
     values: { type: 'ARRAY', items: { type: 'OBJECT', properties: { key: { type: 'STRING' }, value: { type: 'STRING' } }, required: ['key', 'value'] } },
     target: { type: 'STRING' },
     reply: { type: 'STRING' },
@@ -995,14 +1135,412 @@ intent:
 - "change": they want to change an earlier answer. target = that field's key from EARLIER ANSWERS; values = the new value if they gave it (same key).
 - "back": go to the previous question. "repeat": they want the question again or didn't hear. "skip": they want to skip an optional field. "done": they finished an action (e.g. uploaded a photo).
 - "resume": they want Ayesha to help again / fill the form for them / continue (e.g. "help me", "can you fill the rest", "let's continue").
+- "self": they want to enter their details on the screen themselves, without Ayesha filling the form (e.g. "I'll do it myself", "main khud bhar loonga", "let me type it").
 - "other": greetings, small talk, unclear speech. reply = one short sentence.
 Urdu words to recognise: haan/ji/jee/bilkul/theek/sahi = yes; nahi/nahin/galat = no; madad = help; dobara = again; aage = next.`;
+
+/* ============ Home page: before any form is open ============ */
+const ACCOUNT_IDS = ['asaan', 'freelancer', 'roshan', 'urooj', 'mukammal'];
+const HOME_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    intent: { type: 'STRING', enum: ['open_account', 'question', 'complaint', 'callback', 'apply_card', 'other'] },
+    account: { type: 'STRING', enum: [...ACCOUNT_IDS, 'unknown'] },
+    urgent: { type: 'BOOLEAN' },
+    reply: { type: 'STRING' },
+    language: { type: 'STRING', enum: ['en', 'ur', 'neutral'] }
+  },
+  required: ['intent', 'language']
+};
+const HOME_SYSTEM = `You are Ayesha, UBL's (United Bank Limited, Pakistan) friendly digital assistant on the bank's website, talking with a customer by voice. The customer speaks English or Urdu (often Roman Urdu, sometimes mixed with English; the text may arrive in Hindi/Devanagari script) and there may be speech-recognition errors. Return JSON only.
+language: "ur" if the customer is speaking Urdu/Roman Urdu, "en" if English, "neutral" if unclear.
+Write every reply in the customer's language: English, or Roman Urdu (Urdu in English letters, never Urdu or Hindi script) when language is "ur". Ayesha is female: in Urdu use feminine forms for her ("main madad kar sakti hoon").
+Accounts that can be opened online here: asaan = UBL Asaan Digital Account (PKR account opened fully digitally with just a CNIC); freelancer = UBL Freelancer Account (for freelancers' financial and lifestyle needs); roshan = UBL Roshan Digital Account (multi-currency, for Pakistanis living or holding assets abroad, investment opportunities in Pakistan); urooj = UBL Urooj Account (designed around the banking and lifestyle needs of women); mukammal = UBL Digital Mukammal Account (full-featured everyday account, no limits, cheque book and premium card). Opening online takes under 10 minutes and includes a free debit card.
+intent:
+- "open_account": they want to open / apply for an account now (e.g. "I want to open an account", "account kholna hai", "sign me up for Urooj"). account = the account they named or clearly described, else "unknown". reply = empty.
+- "question": they ask about UBL, its products, services, charges or banking in general. reply = a short, friendly, spoken answer (1-3 full sentences, plain text, no markdown, lists or URLs). Base it on the UBL KNOWLEDGE passages when they cover the question: use their facts and figures exactly, and never add facts or numbers that are not in them. If the passages don't cover a specific detail (a fee, rate, limit, document), say you don't have that detail right now and offer to arrange a call from the UBL helpline team (or they can call 111-825-888); never invent numbers. Where it fits, offer to open an account. For anything outside banking, politely say you can help with UBL banking.
+- "complaint": they want to complain or report a problem with UBL's service, a card, a transaction, charges, the app or a branch (e.g. "complaint karni hai", "my card was charged twice", "ATM ne paise nahi diye"). reply = empty.
+- "apply_card": they want to apply for / get a debit card or credit card now (e.g. "I want a credit card", "card apply karna hai", "mujhe naya debit card chahiye"). Not a complaint about an existing card. reply = empty.
+- "callback": they want someone from UBL / the helpline to call them (e.g. "mujhe call karwa dein", "can someone call me back", or "yes" when Ayesha just offered a call). reply = empty.
+- "other": greetings, small talk, thanks, unclear speech. reply = one short friendly sentence that invites them to ask about accounts or open one.
+urgent = true only for a complaint about a lost or stolen card, a transaction they did not make, or fraud; otherwise false.`;
+
+// The bank's own documents (the UBL bot's knowledge base) for this question.
+async function lookUp(text) {
+  try {
+    const r = await fetch('/api/knowledge', { method: 'POST', body: JSON.stringify({ question: text, context: conv.lastSaid }) });
+    if (!r.ok) return [];
+    return (await r.json()).passages || [];
+  } catch { return []; }
+}
+
+async function homeTurn(text) {
+  const passages = await lookUp(text);
+  const knowledge = passages.length
+    ? 'UBL KNOWLEDGE (from the bank\'s documents, best match first):\n' + passages.map((p, i) => `[${i + 1}] ${p.topic} / ${p.product} / ${p.heading}\n${p.text}`).join('\n\n')
+    : 'UBL KNOWLEDGE: (nothing found)';
+  const prompt = [knowledge, `AYESHA JUST SAID: "${conv.lastSaid}"`, `CUSTOMER SAID: "${text}"`].join('\n\n');
+  const r = await fetch('/api/understand', { method: 'POST', body: JSON.stringify({ system: HOME_SYSTEM, prompt, schema: HOME_SCHEMA }) });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || 'understand failed');
+  if (j.language === 'en' || j.language === 'ur') conv.lang = j.language;
+  if (j.intent === 'open_account') {
+    await enterForm(ACCOUNT_IDS.includes(j.account) ? j.account : 'asaan');
+    return askChoice(T().openingForm);
+  }
+  if (j.intent === 'complaint' || j.intent === 'callback' || j.intent === 'apply_card') return startCase(j.intent === 'apply_card' ? 'card' : j.intent, text, j.intent === 'complaint' && !!j.urgent);
+  return talk(j.reply || T().homeHelp);
+}
+
+/* ===== Home page: complaints and callback requests (saved via /api/case) ===== */
+// The customer asks to complain or to be called back; Ayesha takes the details
+// one question at a time (or several at once), reads them back, and submits.
+// A card in the panel shows what she has noted; it can also be typed into.
+const CASE_CATS = ['card', 'account', 'digital', 'transfer', 'branch', 'charges', 'other'];
+const CALL_TIMES = ['now', 'morning', 'afternoon', 'evening'];
+const CARD_TYPES = ['debit_silver', 'debit_gold', 'debit_platinum', 'credit'];
+const CASE_FIELDS = { complaint: ['name', 'mobile', 'cnic4', 'category', 'details'], callback: ['name', 'mobile', 'details', 'callTime'], card: ['name', 'mobile', 'cnic4', 'cardType', 'city'] };
+const CASE_TEXT = {
+  en: {
+    startComplaint: "I'm sorry about the trouble. I'll register your complaint, and our team will call you back.",
+    startCallback: "Sure, I'll arrange a call from our helpline team.",
+    startCard: "Sure, I'll take your card application, and our team will call you to complete it.",
+    urgent: "If your card is lost or stolen, or you see a transaction you didn't make, please call the UBL helpline right away on 1 1 1, 8 2 5, 8 8 8 to block your card. I'll also register it for you.",
+    q: {
+      name: 'May I have your full name, please?',
+      mobile: 'What is your mobile number, so our team can call you?',
+      cnic4: 'What are the last four digits of your CNIC? You can also say skip.',
+      category: 'What is it about: your card, your account, the app or internet banking, a transfer or remittance, a branch, charges, or something else?',
+      details: 'Please tell me briefly what happened.',
+      topic: 'What would you like to talk to them about?',
+      callTime: 'When is the best time to call you: now, in the morning, afternoon or evening?',
+      cardType: 'Which card would you like: a UBL Silver, Gold or Platinum debit card, or a UBL credit card?',
+      city: 'Which city do you live in?'
+    },
+    badMobile: "That doesn't look like a complete mobile number. Please say all eleven digits, starting with zero three.",
+    badCnic4: 'Please say just the last four digits of your CNIC, or say skip.',
+    confirmQ: 'Is that correct? Shall I submit it?',
+    changeWhat: 'Sure, what would you like to change?',
+    cancelled: "No problem, I haven't submitted anything. Is there anything else I can help you with?",
+    submitFailed: 'Sorry, I could not submit it just now. Please try again in a moment, or call the helpline on 1 1 1, 8 2 5, 8 8 8.',
+    cats: { card: 'your card', account: 'your account', digital: 'the app or internet banking', transfer: 'a transfer or remittance', branch: 'a branch', charges: 'charges', other: 'another matter' },
+    times: { now: 'as soon as possible', morning: 'in the morning', afternoon: 'in the afternoon', evening: 'in the evening' },
+    cards: { debit_silver: 'UBL Silver debit card', debit_gold: 'UBL Gold debit card', debit_platinum: 'UBL Platinum debit card', credit: 'UBL credit card' },
+    gotMobile: m => `Thank you, I have ${m}.`,
+    summary: c => c.kind === 'card'
+      ? `Let me read it back. A ${CT().cards[c.cardType]} for ${c.name}, mobile ${spellDigits(c.mobile)}${c.cnic4 ? ', CNIC ending ' + spellDigits(c.cnic4) : ''}, in ${c.city}.`
+      : c.kind === 'complaint'
+      ? `Let me read it back. A complaint about ${CT().cats[c.category]}, from ${c.name}, mobile ${spellDigits(c.mobile)}${c.cnic4 ? ', CNIC ending ' + spellDigits(c.cnic4) : ''}. ${endDot(c.details)}`
+      : `Let me read it back. A call for ${c.name} on ${spellDigits(c.mobile)}, ${CT().times[c.callTime]}, about ${endDot(c.details).replace(/^./, ch => ch.toLowerCase())}`,
+    done: (c, ref) => c.kind === 'card'
+      ? `Your card application is noted. Your reference number is ${spellRef(ref)}. Our team will call you on ${spellDigits(c.mobile)} to complete it. Is there anything else I can help you with?`
+      : c.kind === 'complaint'
+      ? `Your complaint is registered. Your reference number is ${spellRef(ref)}. Our team will call you on ${spellDigits(c.mobile)}. Is there anything else I can help you with?`
+      : `Done. Our helpline team will call you ${CT().times[c.callTime]} on ${spellDigits(c.mobile)}. Your reference number is ${spellRef(ref)}. Is there anything else I can help you with?`
+  },
+  ur: {
+    startComplaint: 'Mujhe afsos hai ke aap ko pareshani hui. Main aap ki complaint darj kar leti hoon, aur hamari team aap ko call karegi.',
+    startCallback: 'Zaroor, main hamari helpline team se aap ko call karwa deti hoon.',
+    startCard: 'Zaroor, main aap ki card application le leti hoon, aur hamari team aap ko call kar ke isay mukammal karegi.',
+    urgent: 'Agar aap ka card gum ya chori ho gaya hai, ya koi aisi transaction hui hai jo aap ne nahi ki, to abhi UBL helpline 1 1 1, 8 2 5, 8 8 8 par call kar ke apna card block karwayein. Main bhi aap ki complaint darj kar rahi hoon.',
+    q: {
+      name: 'Apna poora naam bata dein, please.',
+      mobile: 'Aap ka mobile number kya hai, taake hamari team aap ko call kar sake?',
+      cnic4: 'Apne CNIC ke aakhri chaar hindse bata dein. Aap skip bhi keh sakte hain.',
+      category: 'Yeh kis baare mein hai: card, account, app ya internet banking, transfer ya remittance, branch, charges, ya kuch aur?',
+      details: 'Mukhtasar bata dein ke kya hua.',
+      topic: 'Aap kis baare mein baat karna chahte hain?',
+      callTime: 'Aap ko kis waqt call karna behtar hoga: abhi, subah, dopahar ya shaam?',
+      cardType: 'Aap kaun sa card lena chahenge: UBL Silver, Gold ya Platinum debit card, ya UBL credit card?',
+      city: 'Aap kis shehar mein rehte hain?'
+    },
+    badMobile: 'Yeh poora mobile number nahi lag raha. Zero teen se shuru kar ke gyarah hindse bata dein.',
+    badCnic4: 'Sirf CNIC ke aakhri chaar hindse bata dein, ya skip keh dein.',
+    confirmQ: 'Kya yeh sahi hai? Main submit kar doon?',
+    changeWhat: 'Zaroor, kya tabdeel karna hai?',
+    cancelled: 'Koi baat nahi, main ne kuch submit nahi kiya. Main aur kis tarah aap ki madad kar sakti hoon?',
+    submitFailed: 'Maazrat, abhi submit nahi ho saka. Thori der baad dobara koshish karein, ya helpline 1 1 1, 8 2 5, 8 8 8 par call karein.',
+    cats: { card: 'card', account: 'account', digital: 'app ya internet banking', transfer: 'transfer ya remittance', branch: 'branch', charges: 'charges', other: 'kisi aur maamle' },
+    times: { now: 'jald az jald', morning: 'subah', afternoon: 'dopahar', evening: 'shaam' },
+    cards: { debit_silver: 'UBL Silver debit card', debit_gold: 'UBL Gold debit card', debit_platinum: 'UBL Platinum debit card', credit: 'UBL credit card' },
+    gotMobile: m => `Shukriya, aap ka number ${m} hai.`,
+    summary: c => c.kind === 'card'
+      ? `Main dohra deti hoon. ${c.name} ke liye ${CT().cards[c.cardType]}, mobile ${spellDigits(c.mobile)}${c.cnic4 ? ', CNIC ke aakhri hindse ' + spellDigits(c.cnic4) : ''}, shehar ${c.city}.`
+      : c.kind === 'complaint'
+      ? `Main dohra deti hoon. ${cap(CT().cats[c.category])} ke baare mein complaint, ${c.name} ki taraf se, mobile ${spellDigits(c.mobile)}${c.cnic4 ? ', CNIC ke aakhri hindse ' + spellDigits(c.cnic4) : ''}. ${endDot(c.details)}`
+      : `Main dohra deti hoon. ${c.name} ke liye call, number ${spellDigits(c.mobile)}, ${CT().times[c.callTime]}, is baare mein: ${endDot(c.details)}`,
+    done: (c, ref) => c.kind === 'card'
+      ? `Aap ki card application note ho gayi hai. Aap ka reference number ${spellRef(ref)} hai. Hamari team aap ko ${spellDigits(c.mobile)} par call kar ke isay mukammal karegi. Aur koi madad chahiye?`
+      : c.kind === 'complaint'
+      ? `Aap ki complaint darj ho gayi hai. Aap ka reference number ${spellRef(ref)} hai. Hamari team aap ko ${spellDigits(c.mobile)} par call karegi. Aur koi madad chahiye?`
+      : `Ho gaya. Hamari helpline team aap ko ${CT().times[c.callTime]} ${spellDigits(c.mobile)} par call karegi. Aap ka reference number ${spellRef(ref)} hai. Aur koi madad chahiye?`
+  }
+};
+const CT = () => CASE_TEXT[conv.lang] || CASE_TEXT.en;
+const endDot = t => /[.!?]$/.test(t) ? t : t + '.';
+const cap = t => t.charAt(0).toUpperCase() + t.slice(1);
+const caseFixed = lang => {
+  const t = CASE_TEXT[lang];
+  return [t.startComplaint, t.startCallback, t.startCard, t.urgent, ...Object.values(t.q), t.badMobile, t.badCnic4, t.confirmQ, t.changeWhat, t.cancelled, t.submitFailed];
+};
+// Numbers are read one digit at a time, in groups: "0 3 0 0, 1 2 3, 4 5 6 7".
+const spellDigits = d => {
+  const s = String(d), groups = s.length === 11 ? [s.slice(0, 4), s.slice(4, 7), s.slice(7)] : [s];
+  return groups.map(g => g.split('').join(' ')).join(', ');
+};
+const spellRef = ref => ref.split('-').map(p => p.split('').join(' ')).join(', ');
+
+const CASE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    action: { type: 'STRING', enum: ['provide', 'yes', 'no', 'change', 'cancel', 'skip', 'repeat', 'question'] },
+    name: { type: 'STRING' },
+    mobile: { type: 'STRING' },
+    cnic4: { type: 'STRING' },
+    category: { type: 'STRING', enum: [...CASE_CATS, 'none'] },
+    details: { type: 'STRING' },
+    callTime: { type: 'STRING', enum: [...CALL_TIMES, 'none'] },
+    cardType: { type: 'STRING', enum: [...CARD_TYPES, 'none'] },
+    city: { type: 'STRING' },
+    reply: { type: 'STRING' },
+    language: { type: 'STRING', enum: ['en', 'ur', 'neutral'] }
+  },
+  required: ['action', 'language']
+};
+const CASE_SYSTEM = `You are Ayesha, UBL's (United Bank Limited, Pakistan) digital assistant, taking down a customer's complaint, callback request or card application by voice. The customer speaks English or Urdu (often Roman Urdu, sometimes in Hindi/Devanagari script) and there may be speech-recognition errors. Return JSON only. Only fill a field with what the customer said in THIS turn; leave it empty (or "none") otherwise. Never invent details.
+Fields:
+- name: the customer's full name, properly capitalised, when they give it (an answer like "Ali Raza" to the name question is a name).
+- mobile: their Pakistani mobile number as digits only. Convert spoken numbers in English or Urdu to digits (zero/sifar=0, ek=1, do=2, teen=3, chaar=4, paanch=5, chhe=6, saat=7, aath=8, nau=9, "double five"=55, "teen sau"=300). Keep every digit they said, in order.
+- cnic4: the last four digits of their CNIC. If they say the whole CNIC, return only its last four digits.
+- category: card (debit/credit card, ATM, lost or stolen card), account (account opening, balance, statement, blocked or frozen account), digital (UBL Digital app, internet banking, login, OTP), transfer (fund transfer, IBFT, Raast, remittance, bill payment), branch (branch staff or service), charges (fees, deductions, charged twice), other; "none" if not clear.
+- details: what the complaint or call is about, as one or two clear sentences in the customer's language (Roman Urdu if they speak Urdu), keeping all their facts (amounts, dates, places). When EXISTING DETAILS are given and the customer adds to them, return the combined text. Not names or phone numbers. Only the actual problem or topic: a bare request to complain or to be called ("complaint karni hai", "can someone call me", "I want to talk to someone") is NOT a detail: leave details empty then.
+- cardType (card applications): debit_silver, debit_gold, debit_platinum (UBL Silver / Gold / Platinum debit card), credit (any UBL credit card); "none" if not said.
+- city: the city they live in, properly capitalised (e.g. Karachi, Lahore), when they say it.
+- callTime: now (abhi, jaldi), morning (subah), afternoon (dopahar), evening (shaam); "none" if not said.
+action:
+- "provide": they give any of the information above.
+- "yes": they confirm or agree (haan, ji, jee, theek hai, sahi, bilkul, yes, correct, submit kar dein).
+- "no": they say it is wrong but not what to change.
+- "change": they correct something; also fill the corrected field.
+- "cancel": they no longer want to go on (cancel, rehne dein, nahi karni, chhorein).
+- "skip": they want to skip the question (skip, nahi batana, pata nahi).
+- "repeat": they want the question again or didn't hear.
+- "question": they ask something else. reply = a short answer (1-2 sentences) in their language; for account fees or rates say they are in UBL's Schedule of Charges.
+language: "ur" for Urdu/Roman Urdu, "en" for English, "neutral" if unclear. Never ask for PINs, passwords, OTPs or full card numbers.`;
+
+const caseFlow = { on: false, kind: '', stage: '', urgent: false, asked: null, data: {}, skipped: new Set(), ref: '' };
+const caseMissing = () => CASE_FIELDS[caseFlow.kind].find(k => !caseFlow.data[k] && !caseFlow.skipped.has(k));
+const normMobile = v => { let d = String(v || '').replace(/\D/g, ''); if (/^923\d{9}$/.test(d)) d = '0' + d.slice(2); if (/^3\d{9}$/.test(d)) d = '0' + d; return d; };
+
+// Put what the customer gave into the request; returns problems ('mobile', 'cnic4').
+function caseApply(j) {
+  const d = caseFlow.data, bad = [];
+  const val = k => (typeof j[k] === 'string' && j[k].trim() && j[k] !== 'none') ? j[k].trim() : '';
+  if (val('name')) d.name = val('name').replace(/\s+/g, ' ').slice(0, 80);
+  if (val('mobile')) { const m = normMobile(val('mobile')); if (/^03\d{9}$/.test(m)) d.mobile = m; else { d.mobile = ''; bad.push('mobile'); } }
+  if (val('cnic4')) { const c = val('cnic4').replace(/\D/g, ''); if (c.length >= 4) { d.cnic4 = c.slice(-4); caseFlow.skipped.delete('cnic4'); } else bad.push('cnic4'); }
+  if (CASE_CATS.includes(j.category)) d.category = j.category;
+  if (CALL_TIMES.includes(j.callTime)) d.callTime = j.callTime;
+  if (CARD_TYPES.includes(j.cardType)) d.cardType = j.cardType;
+  if (val('city')) d.city = val('city').slice(0, 60);
+  if (val('details')) d.details = val('details').slice(0, 1500);
+  caseCard();
+  return bad;
+}
+
+async function caseUnderstand(text) {
+  const c = caseFlow, d = c.data;
+  const prompt = [
+    `REQUEST TYPE: ${c.kind === 'complaint' ? 'complaint' : c.kind === 'card' ? 'card application' : 'callback request'}`,
+    `NOTED SO FAR: ${JSON.stringify(d)}`,
+    d.details ? `EXISTING DETAILS: "${d.details}"` : '',
+    `STAGE: ${c.stage === 'confirm' ? 'Ayesha read everything back and asked whether to submit' : 'collecting details'}`,
+    c.asked ? `CURRENT QUESTION is for the field: ${c.asked}` : '',
+    `AYESHA JUST SAID: "${conv.lastSaid}"`,
+    `CUSTOMER SAID: "${text}"`
+  ].filter(Boolean).join('\n');
+  const r = await fetch('/api/understand', { method: 'POST', body: JSON.stringify({ system: CASE_SYSTEM, prompt, schema: CASE_SCHEMA }) });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || 'understand failed');
+  if (j.language === 'en' || j.language === 'ur') conv.lang = j.language;
+  return j;
+}
+
+// Ask for the next missing detail, or read everything back.
+function caseAsk(...prefix) {
+  const k = caseMissing();
+  caseFlow.asked = k || null;
+  caseFlow.stage = k ? 'collect' : 'confirm';
+  caseCard();
+  if (!k) return talk(...prefix, CT().summary({ kind: caseFlow.kind, ...caseFlow.data }), CT().confirmQ);
+  const q = CT().q[k === 'details' && caseFlow.kind === 'callback' ? 'topic' : k];
+  return talk(...prefix, q);
+}
+
+async function startCase(kind, text, urgent) {
+  Object.assign(caseFlow, { on: true, kind, stage: 'collect', urgent, asked: null, data: {}, skipped: new Set(), ref: '' });
+  if (kind !== 'complaint') caseFlow.data.category = 'other';
+  if (await openSide(kind)) Web.show();
+  caseCard();
+  const j = await caseUnderstand(text).catch(() => ({}));
+  if (j.action === 'provide' || j.action === 'change') caseApply(j);
+  return caseAsk(kind === 'complaint' ? CT().startComplaint : kind === 'card' ? CT().startCard : CT().startCallback, urgent ? CT().urgent : '');
+}
+
+async function caseTurn(text) {
+  const c = caseFlow;
+  const j = await caseUnderstand(text);
+  if (j.action === 'cancel') return caseCancel();
+  if (j.action === 'repeat') return caseAsk();
+  if (j.action === 'question') return caseAsk(j.reply);
+  if (j.action === 'skip' && c.asked === 'cnic4') { c.skipped.add('cnic4'); return caseAsk(); }
+  const before = JSON.stringify(c.data);
+  const bad = caseApply(j);
+  if (bad.includes('mobile')) { c.asked = 'mobile'; c.stage = 'collect'; caseCard(); return talk(CT().badMobile); }
+  if (bad.includes('cnic4') && c.asked === 'cnic4') return talk(CT().badCnic4);
+  const changed = JSON.stringify(c.data) !== before;
+  if (c.stage === 'confirm') {
+    if (j.action === 'yes' && !changed) return caseSubmit();
+    if (!changed) return talk(CT().changeWhat);
+    return caseAsk();                                   // corrected: read back again
+  }
+  if (!changed && j.action !== 'provide') return caseAsk();
+  const gotMobile = c.asked === 'mobile' && c.data.mobile && !before.includes(c.data.mobile);
+  return caseAsk(gotMobile ? CT().gotMobile(spellDigits(c.data.mobile)) : '');
+}
+
+async function caseSubmit() {
+  const c = caseFlow;
+  if (c.stage === 'sending' || caseMissing()) return;
+  c.stage = 'sending'; caseCard();
+  try {
+    const r = await fetch('/api/case', { method: 'POST', body: JSON.stringify({ kind: c.kind, urgent: c.urgent, lang: conv.lang, ...c.data }) });
+    const j = await r.json();
+    if (!r.ok || !j.ref) throw new Error(j.error || 'case ' + r.status);
+    c.ref = j.ref; c.stage = 'done'; c.on = false; c.asked = null; caseCard();
+    return talk(CT().done({ kind: c.kind, ...c.data }, j.ref));
+  } catch (e) {
+    console.warn('[ayesha] case submit failed:', e.message);
+    c.stage = 'confirm'; caseCard();
+    return talk(CT().submitFailed);
+  }
+}
+
+function caseCancel() {
+  Object.assign(caseFlow, { on: false, stage: '', asked: null });
+  caseCard();
+  closeSide();
+  return talk(CT().cancelled);
+}
+
+// The card: what she has noted, editable by hand; Submit / Cancel.
+const CASE_LABELS = { name: 'Full name', mobile: 'Mobile number', cnic4: 'CNIC last 4', category: 'About', details: 'Details', callTime: 'Best time to call', cardType: 'Card', city: 'City' };
+const CASE_TITLES = { complaint: 'Register a complaint', callback: 'Request a callback', card: 'Apply for a card' };
+const CASE_DONE = { complaint: 'Complaint registered', callback: 'Callback requested', card: 'Card application received' };
+const CASE_OPTS = {
+  category: { card: 'Card', account: 'Account', digital: 'App / internet banking', transfer: 'Transfer / remittance', branch: 'Branch', charges: 'Charges', other: 'Other' },
+  callTime: { now: 'As soon as possible', morning: 'Morning', afternoon: 'Afternoon', evening: 'Evening' },
+  cardType: { debit_silver: 'UBL Silver debit card', debit_gold: 'UBL Gold debit card', debit_platinum: 'UBL Platinum debit card', credit: 'UBL credit card' }
+};
+let sideFill = Promise.resolve();
+function caseCard() {
+  const onSide = !!side.win && side.kind === caseFlow.kind;
+  const panelEl = $('ayCase');
+  if (onSide) { panelEl.hidden = true; panelEl.innerHTML = ''; panelEl.dataset.kind = ''; }
+  const el = onSide ? side.win.document.getElementById('sfCase') : panelEl, c = caseFlow;
+  if (!el) return;
+  if (!c.on && c.stage !== 'done') { el.hidden = !onSide; if (!onSide) { el.innerHTML = ''; el.dataset.kind = ''; } return; }
+  el.hidden = false;
+  if (c.stage === 'done') {
+    el.dataset.kind = '';
+    el.innerHTML = `<div class="ay-case-head">${CASE_DONE[c.kind]} ✓</div>
+      <div class="ay-case-ref">Reference <b>${c.ref}</b></div><div class="ay-case-hint">We will call you on ${c.data.mobile}.</div>
+      <div class="ay-case-btns"><button type="button" class="ay-case-close">Close</button></div>`;
+    el.querySelector('.ay-case-close').onclick = () => { c.stage = ''; caseCard(); closeSide(); };
+    if (onSide) Web.hide();
+    return;
+  }
+  if (el.dataset.kind !== c.kind) {                    // build once per request; later only values change
+    el.dataset.kind = c.kind;
+    caseCard.pointed = null;
+    el.innerHTML = `<div class="ay-case-head">${CASE_TITLES[c.kind]}${c.urgent ? ' <span class="ay-case-urgent">Urgent: call 111-825-888 to block your card</span>' : ''}</div>`
+      + (onSide ? `<p class="sf-sub">${c.kind === 'card' ? 'Tell Ayesha your details, or type them here. Our team will call you to complete the application.' : 'Tell Ayesha your details, or type them here. Our team will call you back.'}</p>` : '')
+      + CASE_FIELDS[c.kind].map(k => {
+        const label = k === 'details' && c.kind === 'callback' ? 'Topic' : CASE_LABELS[k];
+        const input = CASE_OPTS[k]
+          ? `<select data-k="${k}"><option value="">Choose…</option>${Object.entries(CASE_OPTS[k]).map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}</select>`
+          : k === 'details' ? `<textarea data-k="${k}" rows="2"></textarea>`
+          : `<input data-k="${k}" ${k === 'mobile' ? 'inputmode="numeric" placeholder="03XXXXXXXXX"' : k === 'cnic4' ? 'inputmode="numeric" maxlength="4" placeholder="Optional"' : ''}>`;
+        return `<label class="ay-case-row" data-row="${k}"><span>${label}</span>${input}</label>`;
+      }).join('')
+      + `<div class="ay-case-btns"><button type="button" class="ay-case-cancel">Cancel</button><button type="button" class="ay-case-submit">Submit</button></div>`;
+    el.querySelectorAll('[data-k]').forEach(inp => inp.addEventListener('change', () => {
+      const k = inp.dataset.k, v = inp.value.trim();
+      if (k === 'mobile') { const m = normMobile(v); c.data.mobile = /^03\d{9}$/.test(m) ? m : ''; inp.classList.toggle('bad', !!v && !c.data.mobile); }
+      else if (k === 'cnic4') { c.data.cnic4 = /^\d{4}$/.test(v) ? v : ''; if (!v) c.skipped.add('cnic4'); }
+      else c.data[k] = v;
+      caseCard();
+    }));
+    el.querySelector('.ay-case-cancel').onclick = () => { if (!conv.busy) { conv.busy = true; caseCancel().finally(async () => { await doneSpeaking(); becomeFree(); }); } };
+    el.querySelector('.ay-case-submit').onclick = () => { if (!conv.busy) { conv.busy = true; caseSubmit().finally(async () => { await doneSpeaking(); becomeFree(); }); } };
+  }
+  el.querySelectorAll('[data-k]').forEach(inp => {
+    const k = inp.dataset.k;
+    const want = c.data[k] || '';
+    if (onSide && want && inp.value !== want && inp.dataset.filling !== want && el.ownerDocument.activeElement !== inp) {
+      inp.dataset.filling = want;                     // her cursor types it in, one box at a time
+      sideFill = sideFill.then(() => inp.isConnected && Web.fillBox(inp, want)).catch(() => { }).finally(() => { delete inp.dataset.filling; });
+    } else if (!inp.dataset.filling && el.ownerDocument.activeElement !== inp && !inp.classList.contains('bad')) inp.value = want;
+    inp.closest('.ay-case-row').classList.toggle('asking', c.asked === k);
+    if (onSide && c.asked === k && caseCard.pointed !== k) {   // her cursor goes to the box she is asking about
+      caseCard.pointed = k;
+      const row = inp.closest('.ay-case-row');
+      sideFill = sideFill.then(() => row.isConnected && Web.pointAt(row)).catch(() => { });
+    }
+  });
+  if (onSide && !c.asked && caseCard.pointed) {            // reading it back: no box is being asked about
+    caseCard.pointed = null;
+    sideFill = sideFill.then(() => Web.pointAt(null)).catch(() => { });
+  }
+  el.querySelector('.ay-case-submit').disabled = !!caseMissing() || c.stage === 'sending';
+  el.querySelector('.ay-case-submit').textContent = c.stage === 'sending' ? 'Submitting…' : 'Submit';
+}
+
+// Swap the home page for the account form, in place: same document, so the
+// panel, mic, audio and avatar session stay connected.
+let formOpen = !HOME;
+let formSide = false;
+async function enterForm(account) {
+  if (formOpen) return;
+  if (await openSide('account', `&account-type=${account}`)) { formOpen = true; formSide = true; Web.show(); return; }
+  formOpen = true;
+  history.pushState({ ayForm: true }, '', `form.html?account-type=${account}`);
+  addEventListener('popstate', () => location.reload());   // browser Back: go to the real home page
+  document.title = 'Account Opening Form';
+  const css = document.createElement('link');
+  css.rel = 'stylesheet'; css.href = 'assets/form.css';
+  await new Promise(r => { css.onload = css.onerror = r; document.head.append(css); });
+  document.querySelectorAll('.test-banner, .site-header, .subbar, .hero, section.block, .site-footer, .chat-widget').forEach(el => el.remove());
+  document.body.classList.add('form-body');
+  document.body.insertAdjacentHTML('afterbegin', `
+<div class="test-banner">Internal test build — no data is submitted anywhere. For authorized UBL testing only.</div>
+<header class="fhead"><div class="container">
+  <span class="logo"><span class="oval">UBL</span><span class="tag">where <b>you</b> come first</span></span>
+  <div class="applying"><small>You're applying for</small><b id="acctName">Asaan Digital Account</b></div>
+  <div class="right"><a href="${EMBED ? 'embed.html' : 'index.html'}" class="close" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M6 6l12 12M18 6 6 18"/></svg></a></div>
+</div></header>
+<div class="stepper"><div class="inner" id="stepper"></div></div>
+<main id="screen"></main>`);
+  await import('../form.js');                          // the bank's form renders itself into <main>
+  await new Promise(r => setTimeout(r, 300));          // let it paint before she reads it
+}
 
 async function understand(text) {
   const s = Web.read();
   const context = conv.mode === 'confirm' ? `Ayesha is waiting for a yes/no: is ${conv.pending.label} "${conv.pending.display}" correct?`
     : conv.mode === 'review' ? 'Ayesha read back the section and asked if everything is correct (yes/no).'
     : conv.mode === 'upload' ? 'Ayesha asked them to upload a photo and say when done.'
+    : conv.mode === 'choose' ? 'Ayesha asked whether she should fill in the form for them as they talk ("resume") or they would rather enter their details on the screen themselves ("self").'
     : conv.mode === 'standby' ? 'The customer is filling the form by themselves; Ayesha is standing by until they ask for help.' : '';
   const prompt = [
     `CURRENT SCREEN: ${JSON.stringify({ section: s.section, question: s.title, fields: s.fields.map(promptField) })}`,
@@ -1136,7 +1674,8 @@ async function talk(...parts) {
 }
 
 // The first empty field on the screen (optional ones can be skipped).
-const nextField = (s = Web.read()) => s.fields.find(f => !f.value && !conv.skipped.has(f.key));
+// On the home page there is no form yet (no main#screen): no field.
+const nextField = (s = formOpen ? Web.read() : null) => s?.fields.find(f => !f.value && !conv.skipped.has(f.key));
 
 // Ask whatever the screen needs next. When the screen is complete she
 // presses its Next button herself; at the end of a section she reviews it first.
@@ -1178,6 +1717,21 @@ async function askNext(prefix = '', reviewed = false) {
   return ask(prefix, () => T().checkField);
 }
 
+// When the form opens she asks how they want to fill it: she fills it as they
+// talk, or they enter the details on screen themselves (touch/type) and she stands by.
+async function askChoice(prefix) {
+  if (formOpen && Web.read().kind === 'intro') await Web.next();   // past "Let's Begin" so the fields show
+  conv.mode = 'choose';
+  conv.askedKey = null;
+  Web.pointAt(null);
+  return ask(prefix, () => T().chooseFill);
+}
+async function startSelf() {
+  Object.assign(conv, { mode: 'standby', hinted: true, pending: null, queue: [], askedKey: null });
+  Web.hide();
+  await talk(T().selfFill);
+}
+
 // Uploads happen by the customer's own click, so carry on once the photo shows.
 setInterval(() => {
   if (conv.active && !conv.busy && conv.mode === 'upload' && nextField()?.kind !== 'upload') {
@@ -1196,7 +1750,7 @@ setInterval(() => {
 const manual = { timer: 0, start: null };
 
 function onManualActivity(e) {
-  if (!conv.active || !e.isTrusted || Web.isActing() || ['standby', 'upload', 'final'].includes(conv.mode)) return;
+  if (!conv.active || !formOpen || !e.isTrusted || Web.isActing() || ['standby', 'upload', 'final'].includes(conv.mode)) return;
   if (!e.target.closest?.('main')) return;
   Web.hide();                                  // the customer is using the page: her cursor gets out of the way
   if (!manual.start) manual.start = { pos: Web.read().id, asked: conv.askedKey, mode: conv.mode, typed: false };
@@ -1319,6 +1873,13 @@ async function changeField(target, values) {
 }
 
 async function respond(r, text) {
+  if (conv.mode === 'choose') {
+    if (r.intent === 'self' || r.intent === 'no') return startSelf();
+    if (r.intent === 'question') return talk(r.reply || T().helpHere, reask());
+    if (r.intent === 'answer' && r.values?.length) { conv.mode = 'ask'; return useValues(r.values, text); }
+    if (['resume', 'yes', 'done'].includes(r.intent)) return askNext(T().fillForYou);
+    return talk(T().didntCatch, reask());
+  }
   // Standing by: only come back when asked; answer questions; stay quiet otherwise.
   if (conv.mode === 'standby') {
     // Anything said to her that isn't an answer or a question ("let's start again",
@@ -1376,6 +1937,12 @@ async function respond(r, text) {
 const words = s => s.toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter(Boolean);
 function quickUnderstand(text) {
   const w = words(text);
+  if (conv.mode === 'choose') {
+    if (/\?/.test(text) || w.length > 8) return null;
+    if (w.some(t => /^(myself|self|khud|own|manually|type)$/.test(t))) return { intent: 'self', language: languageOf(w) };
+    if (w.some(t => /^(you|fill|help|yes|sure|ok|okay|please|madad|bhar|bhardo|bhardein|bhar|aap|haan|ji|jee)$/.test(t))) return { intent: 'resume', language: languageOf(w) };
+    return null;
+  }
   if (conv.mode === 'standby') {
     if (/\?/.test(text) || w.length > 6) return null;
     if (w.some(t => /^(continue|resume|help|fill|assist|start|again|restart|ayesha|agent|proceed|ahead)$/.test(t))) return { intent: 'resume', language: 'en' };
@@ -1423,6 +1990,7 @@ async function handle(text) {
   conv.busy = true;
   const turn = conv.turnId;
   try {
+    if (!formOpen) { await (caseFlow.on ? caseTurn(text) : homeTurn(text)); return; }
     const r = quickUnderstand(text) || await understand(text);
     if (turn !== conv.turnId) return;            // the customer took over meanwhile
     if (r.language === 'en' || r.language === 'ur') conv.lang = r.language;
@@ -1449,9 +2017,10 @@ function becomeFree() {
 // Standard sentences: safe to save on disk (no personal data).
 const fixedTexts = lang => {
   const t = TEXT[lang];
-  return [t.greeting, ...t.acks, t.great, t.sure, t.noProblem, t.sorryAbout, t.didntCatch, t.problem, t.helpHere, t.whichDetail,
+  return [t.greeting, t.homeGreeting, t.openingForm, t.homeHelp, t.sideClosed, ...t.acks, t.great, t.sure, t.noProblem, t.sorryAbout, t.didntCatch, t.problem, t.helpHere, t.whichDetail,
     t.noProblemWhichDetail, t.noPhoto, t.tickTerms, t.checkField, t.final, t.submitted, t.standby, t.resume, t.standbyHint, t.askAgain,
-    ...Object.values(t.err), ...Object.values(t.q)];
+    t.chooseFill, t.fillForYou, t.selfFill,
+    ...Object.values(t.err), ...Object.values(t.q), ...caseFixed(lang)];
 };
 const FIXED = new Set([...fixedTexts('en'), ...fixedTexts('ur')]);
 
@@ -1460,7 +2029,7 @@ const FIXED = new Set([...fixedTexts('en'), ...fixedTexts('ur')]);
 // stand-alone sentences.
 const commonClips = lang => {
   const t = TEXT[lang], qs = Object.values(t.q);
-  return [t.greeting, ...qs.flatMap(q => [spoken([ackFor(q, t), q]), q]), t.standby, t.final, t.submitted, t.problem,
+  return [spoken([t.greeting, t.chooseFill]), spoken([t.openingForm, t.chooseFill]), t.fillForYou, t.selfFill, ...qs.flatMap(q => [spoken([ackFor(q, t), q]), q]), t.standby, t.final, t.submitted, t.problem,
     t.noProblemWhichDetail, t.whichDetail, t.noPhoto, t.tickTerms, t.checkField, spoken([t.great, t.final])];
 };
 
@@ -1509,8 +2078,7 @@ async function micOn() {
   };
   mic.src.connect(mic.node);
   mic.on = true;
-  ui.mic.classList.add('on');
-  ui.mic.innerHTML = ICON.mic;
+  setMicUi();
 }
 
 function micOff() {
@@ -1518,8 +2086,37 @@ function micOff() {
   mic.stream.getTracks().forEach(t => t.stop());
   try { mic.src.disconnect(); mic.node.disconnect(); } catch { }
   mic.on = false;
-  ui.mic.classList.remove('on');
-  ui.mic.innerHTML = ICON.micOff;
+  setMicUi();
+}
+
+// The customer's mic choice, kept between visits (default on).
+const micPref = {
+  get() { try { return localStorage.getItem('ay-mic') !== 'off'; } catch { return true; } },
+  set(on) { try { localStorage.setItem('ay-mic', on ? 'on' : 'off'); } catch { } }
+};
+// Both mic buttons (the big one always on screen, and the one by the text box)
+// show the same state: the live mic during a conversation, the choice otherwise.
+function setMicUi() {
+  const on = conv.active ? mic.on : micPref.get();
+  ui.mic.classList.toggle('on', on);
+  ui.mic.innerHTML = on ? ICON.mic : ICON.micOff;
+  ui.fmic.classList.toggle('on', on);
+  ui.fmic.classList.toggle('live', conv.active && mic.on);
+  ui.fmic.innerHTML = (on ? ICON.mic : ICON.micOff) + `<span>${on ? 'Mic on' : 'Mic off'}</span>`;
+  ui.fmic.setAttribute('aria-pressed', String(on));
+  ui.fmic.setAttribute('aria-label', on ? 'Microphone on: tap to turn it off' : 'Microphone off: tap to turn it on');
+  ui.fmic.title = on ? 'Tap to turn the microphone off' : 'Tap to turn the microphone on';
+}
+async function toggleMic() {
+  if (conv.active) {
+    if (mic.on) { micOff(); micPref.set(false); }
+    else { micPref.set(true); await micOn(); }
+    return;
+  }
+  // No conversation yet: turning the mic on starts one; turning it off is remembered.
+  micPref.set(!micPref.get());
+  setMicUi();
+  if (micPref.get()) openPanel();
 }
 
 /* =================== Interrupting her (barge-in) =================== */
@@ -1876,17 +2473,17 @@ async function openPanel() {
   setStatus('connecting', 'Connecting…');
   const ctx = audio();                    // create/resume audio inside the click (browser rule)
   if (ctx.state !== 'running') ctx.resume().catch(() => { });
-  Web.show();                             // her cursor appears and presses "Let's Begin"
-  const begun = Web.read().kind === 'intro' ? Web.next() : null;
+  if (formOpen) Web.show();                // her cursor appears and presses "Let's Begin"
+  const begun = formOpen && Web.read().kind === 'intro' ? Web.next() : null;
   // Wait for the video (up to 20 s) so she greets you on camera; if it is slower,
   // she starts by voice and the video takes over once it has joined.
   await Promise.race([connectFace(), new Promise(r => setTimeout(r, 20000))]);   // LemonSlice can take longer to join
   bey.waveDue = bey.ready;                 // wave only if she greets on camera
   prefetchVoice();
   sttStart();
-  await micOn();
+  if (micPref.get()) await micOn(); else setMicUi();
   await begun;
-  try { await askNext(T().greeting); } finally { await doneSpeaking(); becomeFree(); }
+  try { await (formOpen ? askChoice(T().greeting) : talk(T().homeGreeting)); } finally { await doneSpeaking(); becomeFree(); }
 }
 
 function closePanel() {
@@ -1897,7 +2494,10 @@ function closePanel() {
   stopAudio();
   stopBey();                              // end the realistic-face session right away (saves minutes)
   micOff();
+  setMicUi();
   Web.hide();
+  Object.assign(caseFlow, { on: false, stage: '', asked: null }); caseCard();   // an unfinished complaint is dropped
+  if (side.win) { closeSide(); if (formSide) { formOpen = false; formSide = false; } }
   setStatus('idle', 'Offline');
   document.body.classList.remove('ay-open');
   ui.launcher.classList.remove('hidden');
@@ -1915,13 +2515,43 @@ ui.launcher.addEventListener('pointerenter', prewarmFace);
 $('ayOpen').onclick = openPanel;
 $('ayQuickMic').onclick = openPanel;
 $('ayEnd').onclick = closePanel;
-ui.mic.onclick = () => (mic.on ? micOff() : micOn());
-$('ayForm').onsubmit = e => {
+ui.mic.onclick = toggleMic;
+ui.fmic.onclick = toggleMic;
+setMicUi();
+
+// Tap-to-answer buttons, for touch screens: what she is asking right now.
+const CHIPS = {
+  home: [['Open an account', 'I want to open an account', 1], ['Apply for a card', 'I want to apply for a card'], ['Register a complaint', 'I want to register a complaint'], ['Request a callback', 'Please call me back']],
+  choose: [['Fill it for me', 'Fill it for me', 1], ["I'll fill it myself", "I'll fill it myself"]],
+  standby: [['Help me fill', 'Help me fill', 1]]
+};
+const chipsNow = () => !conv.active ? '' : formOpen ? (conv.mode === 'choose' ? 'choose' : conv.mode === 'standby' ? 'standby' : '')
+  : (caseFlow.on ? '' : 'home');
+setInterval(() => {
+  const kind = chipsNow();
+  if (ui.chips.dataset.kind === kind) return;
+  ui.chips.dataset.kind = kind;
+  ui.chips.hidden = !kind;
+  ui.chips.innerHTML = (CHIPS[kind] || []).map(([label, text, main]) =>
+    `<button type="button" class="${main ? 'main' : ''}" data-say="${text.replace(/"/g, '&quot;')}">${label}</button>`).join('');
+}, 150);
+ui.chips.onclick = e => {
+  const b = e.target.closest('button[data-say]');
+  if (!b || !conv.active) return;
+  if (conv.busy && speaking()) { conv.hushed = true; stopAudio(); }   // a tap answers now: she stops talking
+  sendText(b.dataset.say);
+};
+$('ayForm').onsubmit = async e => {
   e.preventDefault();
   const t = ui.text.value.trim();
   ui.text.value = '';
+  if (t && !conv.active) await openPanel();      // in the widget the box shows before she has started
   if (t) sendText(t);
 };
+if (EMBED) {
+  $('ayStart').onclick = openPanel;
+  ui.stage.appendChild(ui.fmic);                  // the mic switch rides on her video inside the widget
+}
 
 // Typing in the launcher card opens the panel and sends the message.
 const quick = $('ayQuickText');

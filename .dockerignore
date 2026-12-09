@@ -12,3 +12,4 @@ transcriber/whisper
 transcriber/gemini/testsets
 transcriber/gemini/results
 __pycache__
+cases-data
