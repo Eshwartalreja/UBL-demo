@@ -110,7 +110,7 @@ section.block { padding: 70px 0; }
 .bg-soft { background: var(--soft); }
 
 /* ---------- Account carousel ---------- */
-.carousel { position: relative; }
+.carousel { position: relative; overflow-x: clip; overflow-clip-margin: 30px; }   /* the sliding strip must not widen the page (phones zoomed out and hid Ayesha) */
 .cards-track { display: grid; grid-template-columns: repeat(3, 1fr); gap: 26px; }
 .acct-card { background: #fff; border: 1px solid #eef1f4; border-radius: 10px; box-shadow: var(--shadow-card); padding: 34px 28px; text-align: center; display: flex; flex-direction: column; transition: .2s; }
 .acct-card:hover { box-shadow: 0 16px 40px rgba(0,74,124,.14); transform: translateY(-4px); }
@@ -184,4 +184,6 @@ footer a:hover { color: #fff; }
   .footer-top { grid-template-columns: 1fr; }
   .chat-widget .msg { display: none; }
   .carousel .arrow { display: none; }
+  .carousel { overflow-x: auto; scroll-snap-type: x mandatory; -webkit-overflow-scrolling: touch; }   /* swipe through the accounts */
+  .acct-card { scroll-snap-align: start; }
 }

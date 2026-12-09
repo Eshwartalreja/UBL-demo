@@ -9,6 +9,19 @@ const hash = s => crypto.createHash('sha256').update(s).digest();
 const sign = expires => crypto.createHmac('sha256', hash('ubl-demo-session|' + PASSWORD)).update(String(expires)).digest('hex');
 const same = (a, b) => crypto.timingSafeEqual(hash(a), hash(b));
 
+// Ayesha inside the UBL chat widget: the widget loads /embed.html?k=EMBED_KEY in an iframe
+// on another site, where the password cookie is never sent. The key gives that iframe its own
+// cookie (Partitioned: it lives only inside that site's frame) for Ayesha's page and APIs,
+// never for the staff complaints list.
+const EMBED_KEY = process.env.EMBED_KEY || '';
+const EMBED_HOURS = 12;
+const signEmbed = expires => crypto.createHmac('sha256', hash('ubl-demo-embed|' + EMBED_KEY + '|' + PASSWORD)).update(String(expires)).digest('hex');
+function embedIn(req) {
+  const m = /(?:^|;\s*)demo_embed=(\d+)\.([a-f0-9]{64})/.exec(req.headers.cookie || '');
+  return !!EMBED_KEY && !!m && +m[1] > Date.now() && same(m[2], signEmbed(m[1]));
+}
+const STAFF_ONLY = /^\/complaints/;
+
 function signedIn(req) {
   const m = /(?:^|;\s*)demo_session=(\d+)\.([a-f0-9]{64})/.exec(req.headers.cookie || '');
   return !!m && +m[1] > Date.now() && same(m[2], sign(m[1]));
@@ -58,7 +71,13 @@ function gate(req, res, url) {
     });
     return true;
   }
+  if (EMBED_KEY && url.pathname === '/embed.html' && same(url.searchParams.get('k') || '', EMBED_KEY)) {
+    const expires = Date.now() + EMBED_HOURS * 36e5;
+    res.setHeader('set-cookie', `demo_embed=${expires}.${signEmbed(expires)}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=${EMBED_HOURS * 3600}`);
+    return false;
+  }
   if (signedIn(req)) return false;
+  if (embedIn(req) && !STAFF_ONLY.test(url.pathname)) return false;
   if (req.method === 'GET' && !url.pathname.startsWith('/api/')) show(res, 200, '');
   else { res.writeHead(401); res.end('Sign in first'); }
   return true;

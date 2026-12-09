@@ -52,6 +52,15 @@ const GEMINI = process.env.GEMINI_BASE || 'https://generativelanguage.googleapis
 const TTS_MODELS = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts', 'gemini-3.1-flash-tts-preview'];
 const TTS_PER_MINUTE = 9;
 
+// TTS_PROVIDER=azure: Azure Speech instead of Gemini TTS. Azure always speaks in
+// the voice asked for, so the voice guard (and its wait for the whole sentence)
+// is skipped and audio streams as it is made. Urdu is spoken from Urdu script
+// (the Urdu voice cannot read Roman Urdu); see urduScript().
+const TTS_PROVIDER = (process.env.TTS_PROVIDER || 'gemini').toLowerCase();
+const AZ_KEY = process.env.AZURE_SPEECH_KEY || '', AZ_REGION = process.env.AZURE_SPEECH_REGION || 'eastus2';
+const AZ_VOICE = { ur: process.env.AZURE_VOICE_UR || 'ur-PK-UzmaNeural', en: process.env.AZURE_VOICE_EN || 'en-IN-NeerjaNeural' };
+if (TTS_PROVIDER === 'azure' && !AZ_KEY) { console.error('TTS_PROVIDER=azure needs AZURE_SPEECH_KEY'); process.exit(1); }
+
 // Beyond Presence: realistic talking face via a LiveKit room (preferred when configured).
 // Needs BEY_API_KEY + LiveKit Cloud credentials; BEY_AVATAR_ID picks the face.
 // AVATAR_VIDEO=off in .env switches the talking-face video off (voice only, no
@@ -63,6 +72,70 @@ const LIVEKIT_URL = process.env.LIVEKIT_URL || '';
 const LIVEKIT_API_KEY = process.env.LIVEKIT_API_KEY || '';
 const LIVEKIT_API_SECRET = process.env.LIVEKIT_API_SECRET || '';
 
+// ---- Knowledge base: the same documents the UBL bot uses (Odin bot builder ->
+// Qdrant). The question is embedded with the same Azure OpenAI model the
+// documents were embedded with, then every topic collection is searched and
+// the best passages go back to the page, which gives them to the answer model.
+const KB = {
+  qdrant: (process.env.KB_QDRANT_URL || '').replace(/\/$/, ''),
+  qdrantKey: process.env.KB_QDRANT_API_KEY || '',
+  prefix: process.env.KB_COLLECTION_PREFIX || '',
+  embedUrl: process.env.KB_EMBED_ENDPOINT
+    ? `${process.env.KB_EMBED_ENDPOINT.replace(/\/$/, '')}/openai/deployments/${process.env.KB_EMBED_DEPLOYMENT || 'text-embedding-3-large'}/embeddings?api-version=${process.env.KB_EMBED_API_VERSION || '2024-02-01'}`
+    : '',
+  embedKey: process.env.KB_EMBED_KEY || '',
+  collections: null, listedAt: 0
+};
+const kbOn = () => !!(KB.qdrant && KB.prefix && KB.embedUrl && KB.embedKey);
+const qdrant = (p, body) => fetch(KB.qdrant + p, {
+  method: body ? 'POST' : 'GET', signal: AbortSignal.timeout(5000),
+  headers: { 'api-key': KB.qdrantKey, 'content-type': 'application/json' },
+  ...(body ? { body: JSON.stringify(body) } : {})
+}).then(async r => { const j = await r.json(); if (!r.ok) throw new Error('Qdrant ' + r.status + ': ' + JSON.stringify(j).slice(0, 150)); return j.result; });
+
+async function kbCollections() {                 // topic collections that hold documents (re-listed every 10 min)
+  if (KB.collections && Date.now() - KB.listedAt < 600e3) return KB.collections;
+  const all = (await qdrant('/collections')).collections.map(c => c.name).filter(n => n.startsWith(KB.prefix));
+  const sizes = await Promise.all(all.map(n => qdrant('/collections/' + encodeURIComponent(n)).then(i => i.points_count || 0, () => 0)));
+  KB.collections = all.filter((n, i) => sizes[i] > 0);
+  KB.listedAt = Date.now();
+  return KB.collections;
+}
+
+async function knowledge({ question, context }) {
+  if (!kbOn()) return { passages: [], off: true };
+  const q = String(question || '').slice(0, 500);
+  if (!q.trim()) return { passages: [] };
+  const t0 = Date.now();
+  const er = await fetch(KB.embedUrl, {
+    method: 'POST', signal: AbortSignal.timeout(8000),
+    headers: { 'api-key': KB.embedKey, 'content-type': 'application/json' },
+    body: JSON.stringify({ input: (context ? `Previous answer: ${String(context).slice(0, 300)}\n` : '') + `Question: ${q}` })
+  });
+  const ej = await er.json();
+  if (!er.ok) throw new Error('Embedding failed: ' + (ej.error?.message || er.status));
+  const vector = ej.data[0].embedding;
+  const cols = await kbCollections();
+  const hits = (await Promise.all(cols.map(c =>
+    qdrant(`/collections/${encodeURIComponent(c)}/points/search`, { vector, limit: 3, with_payload: true }).catch(() => [])
+  ))).flat().sort((a, b) => b.score - a.score);
+  const seen = new Set(), passages = [];
+  for (const h of hits) {
+    const p = h.payload || {};
+    let text = '';
+    try { text = JSON.parse(p._node_content || '{}').text || ''; } catch { /* no text */ }
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    passages.push({
+      score: +h.score.toFixed(3), topic: p.topic, product: [p.sub_topic, p.sub_sub_topic].filter(Boolean).join(' / '),
+      heading: [p.Heading_1, p.Heading_2].filter(Boolean).join(' / '), text: text.slice(0, 1800)
+    });
+    if (passages.length === 5) break;
+  }
+  console.log(`[kb] ${passages.length} passages in ${Date.now() - t0} ms, top ${passages[0]?.score ?? '-'} (${passages[0]?.topic ?? '-'})`);
+  return { passages };
+}
+
 const CACHE_DIR = path.join(ROOT, 'voice-cache');
 fs.mkdirSync(CACHE_DIR, { recursive: true });
 
@@ -71,7 +144,7 @@ const MIME = {
   '.mjs': 'text/javascript; charset=utf-8', '.json': 'application/json', '.glb': 'model/gltf-binary',
   '.bin': 'application/octet-stream', '.png': 'image/png', '.jpg': 'image/jpeg', '.svg': 'image/svg+xml', '.ico': 'image/x-icon'
 };
-const BLOCKED = /(^|[\\/])(\.env|\.git|\.backups|node_modules|server\.js|voice-cache|voice-guard|package(-lock)?\.json|transcriber|\.claude|[^\\/]*Chat History\.md|history\.md|debug-clips|auth\.js|Dockerfile|render\.yaml|start\.(sh|command))([\\/]|$)/i;
+const BLOCKED = /(^|[\\/])(\.env|\.git|\.backups|node_modules|server\.js|voice-cache|voice-guard|package(-lock)?\.json|transcriber|\.claude|[^\\/]*Chat History\.md|history\.md|debug-clips|auth\.js|Dockerfile|render\.yaml|start\.(sh|command)|cases-data)([\\/]|$)/i;
 
 const readJson = req => new Promise((resolve, reject) => {
   let body = '';
@@ -230,7 +303,21 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
 });
 
 // ---- /api/understand: { system, prompt, schema } -> parsed JSON from the model
+const URDU_OF = new Map();            // Roman Urdu reply -> the same reply in Urdu script (Azure voice)
 async function understand({ system, prompt, schema }) {
+  const t0 = Date.now();
+  const wantUrdu = TTS_PROVIDER === 'azure' && schema?.properties?.reply;
+  if (wantUrdu) {
+    schema = { ...schema, properties: { ...schema.properties, reply_urdu: { type: 'STRING' } } };
+    system += '\n\nAlso fill reply_urdu: if reply is in Roman Urdu, the same reply written in Urdu script (for a text-to-speech voice: write English words, brand names and abbreviations as they are pronounced in Urdu script, e.g. UBL = یو بی ایل, and numbers as Urdu words). If reply is English or empty, reply_urdu is empty.';
+  }
+  const out = await understandCall({ system, prompt, schema });
+  if (wantUrdu && out.reply && out.reply_urdu) { URDU_OF.set(out.reply.trim(), out.reply_urdu.trim()); if (URDU_OF.size > 300) URDU_OF.delete(URDU_OF.keys().next().value); }
+  delete out.reply_urdu;
+  console.log(`[timing] understand ${Date.now() - t0} ms`);
+  return out;
+}
+async function understandCall({ system, prompt, schema }) {
   const r = await fetch(GEMINI + NLU_MODEL + ':generateContent', {
     method: 'POST',
     headers: { 'x-goog-api-key': API_KEY, 'content-type': 'application/json' },
@@ -243,6 +330,65 @@ async function understand({ system, prompt, schema }) {
   const j = await r.json();
   if (!r.ok) throw new Error(j.error?.message || `Model error ${r.status}`);
   return JSON.parse(j.candidates?.[0]?.content?.parts?.[0]?.text || '{}');
+}
+
+// ---- Complaints and callback requests (taken by Ayesha on the home page).
+// One JSON line per request in CASES_FILE (k8s: a persistent volume at
+// cases-data/). Staff see them at /complaints (behind the site password).
+const CASES_FILE = process.env.CASES_FILE || path.join(ROOT, 'cases-data', 'cases.jsonl');
+const CASE_CATEGORIES = ['card', 'account', 'digital', 'transfer', 'branch', 'charges', 'other'];
+const CALL_TIMES = ['now', 'morning', 'afternoon', 'evening'];
+const CARD_TYPES = ['debit_silver', 'debit_gold', 'debit_platinum', 'credit'];
+const caseHits = [];
+function readCases() {
+  try { return fs.readFileSync(CASES_FILE, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)); } catch { return []; }
+}
+function saveCase(b) {
+  const now = Date.now();
+  while (caseHits.length && now - caseHits[0] > 600e3) caseHits.shift();
+  if (caseHits.length >= 30) throw Object.assign(new Error('Too many requests, try again in a few minutes.'), { status: 429 });
+  const str = (v, n) => String(v ?? '').replace(/[\u0000-\u001f]+/g, ' ').trim().slice(0, n);
+  const kind = ['callback', 'card'].includes(b.kind) ? b.kind : 'complaint';
+  let mobile = String(b.mobile || '').replace(/\D/g, '');
+  if (/^923\d{9}$/.test(mobile)) mobile = '0' + mobile.slice(2);
+  const c = {
+    kind, name: str(b.name, 80), mobile, cnic4: /^\d{4}$/.test(b.cnic4 || '') ? b.cnic4 : '',
+    category: CASE_CATEGORIES.includes(b.category) ? b.category : 'other',
+    details: str(b.details, 1500), callTime: CALL_TIMES.includes(b.callTime) ? b.callTime : '',
+    urgent: !!b.urgent, lang: b.lang === 'ur' ? 'ur' : 'en',
+    cardType: kind === 'card' && CARD_TYPES.includes(b.cardType) ? b.cardType : '', city: kind === 'card' ? str(b.city, 60) : ''
+  };
+  if (!c.name || !/^03\d{9}$/.test(c.mobile) || (kind === 'complaint' && !c.details) || (kind === 'card' && (!c.cardType || !c.city))) throw Object.assign(new Error('Missing or invalid details'), { status: 400 });
+  // Pakistan time for the reference and the list.
+  const pk = new Date(now + 5 * 3600e3).toISOString();
+  const day = pk.slice(5, 10).replace('-', '');
+  const prefix = ({ callback: 'CB', card: 'CRD' }[kind] || 'CMP') + '-' + day + '-';
+  const n = readCases().filter(x => x.ref?.startsWith(prefix)).length + 1;
+  c.ref = prefix + String(n).padStart(4, '0');
+  c.created = pk.slice(0, 19).replace('T', ' ') + ' PKT';
+  fs.mkdirSync(path.dirname(CASES_FILE), { recursive: true });
+  fs.appendFileSync(CASES_FILE, JSON.stringify(c) + '\n');
+  caseHits.push(now);
+  console.log('[case]', c.ref, c.category, c.urgent ? 'URGENT' : '');
+  return { ref: c.ref };
+}
+const esc = v => String(v ?? '').replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+const CASE_COLS = [['ref', 'Reference'], ['created', 'Received'], ['kind', 'Type'], ['urgent', 'Urgent'], ['name', 'Name'], ['mobile', 'Mobile'], ['cnic4', 'CNIC (last 4)'], ['category', 'Category'], ['cardType', 'Card'], ['city', 'City'], ['callTime', 'Call time'], ['details', 'Details'], ['lang', 'Language']];
+function casesPage(res) {
+  const rows = readCases().reverse().map(c => '<tr>' + CASE_COLS.map(([k]) => `<td>${esc(k === 'urgent' ? (c.urgent ? 'YES' : '') : c[k])}</td>`).join('') + '</tr>').join('');
+  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Complaints and callbacks</title><style>
+body{font:14px system-ui,sans-serif;margin:24px;color:#1b2733}h1{font-size:20px}a{color:#0067b1}
+table{border-collapse:collapse;width:100%;margin-top:12px}th,td{border:1px solid #dbe3ea;padding:6px 8px;text-align:left;vertical-align:top}
+th{background:#eef4f9}td:nth-child(12){max-width:420px;white-space:pre-wrap}</style></head><body>
+<h1>Complaints, callback requests and card applications (taken by Ayesha)</h1><p>${readCases().length} in total, newest first. <a href="/complaints.csv">Download CSV</a></p>
+<table><tr>${CASE_COLS.map(([, h]) => `<th>${h}</th>`).join('')}</tr>${rows || `<tr><td colspan="${CASE_COLS.length}">None yet.</td></tr>`}</table></body></html>`);
+}
+function casesCsv(res) {
+  const q = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+  const lines = [CASE_COLS.map(([, h]) => q(h)).join(','), ...readCases().map(c => CASE_COLS.map(([k]) => q(k === 'urgent' ? (c.urgent ? 'YES' : '') : (k === 'mobile' ? "'" + c[k] : c[k]))).join(','))];
+  res.writeHead(200, { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': 'attachment; filename="ayesha-complaints.csv"', 'cache-control': 'no-store' });
+  res.end('﻿' + lines.join('\r\n'));
 }
 
 // ---- /api/speak: { text, persist?, background? } -> raw PCM stream
@@ -276,7 +422,10 @@ function markTooShort(text, persist) {
   try { fs.writeFileSync(SHORT_FILE, JSON.stringify(savedShort, null, 1)); } catch { /* memory is enough */ }
 }
 
-async function speak({ text, persist, background }, res) {
+async function speak({ text, persist, background, lang }, res) {
+  if (TTS_PROVIDER === 'azure') return azureSpeak({ text, persist, lang }, res);
+  const t0 = Date.now(), w = res.write.bind(res);
+  res.write = (...a) => { if (t0) console.log(`[timing] voice gemini first audio ${Date.now() - t0} ms, ${text.length} chars`); res.write = w; return w(...a); };
   if (tooShort.has(text)) return sendJson(res, 422, { error: 'Sentence too short to verify the voice' });
   const file = persist ? cacheFile(text) : null;
   if (file && fs.existsSync(file)) {                       // saved earlier (verified then): instant, no quota used
@@ -331,7 +480,7 @@ async function speak({ text, persist, background }, res) {
 }
 
 // Send a generation to the browser only once the voice guard has verified
-// ALL of it as Autonoe (no audio leaves before the last window has passed). Windows of 3 s starting every 0.5 s are checked, and
+// ALL of it as Autonoe (no audio leaves before the last window has passed). Windows of 3 s starting every 1.5 s are checked, and
 // audio is sent only once the window STARTING at it has passed: if the voice
 // changed anywhere, the window starting at the change is (almost) all the
 // other voice, so it fails before any of that audio leaves the server.
@@ -340,7 +489,11 @@ async function speak({ text, persist, background }, res) {
 //   'short'    too little speech to verify
 //   'aborted'  wrong voice part-way: connection cut, the browser retries
 async function guardedStream(r, res, file, text, model) {
-  const WIN = voiceGuard.WINDOW * 2, GRID = 24000;          // in bytes: 3 s windows every 0.5 s
+  // In bytes: 3 s windows every 1.5 s (overlapping by half, as the guard's own
+  // check() does), so every moment is judged twice. Nothing is sent before the
+  // whole clip has passed, so the windows needn't start any closer together:
+  // each one costs ~125 ms of CPU, and windows every 0.5 s made her wait seconds.
+  const WIN = voiceGuard.WINDOW * 2, GRID = voiceGuard.WINDOW;
   const reader = r.body.getReader(), dec = new TextDecoder();
   let sse = '', audio = Buffer.alloc(0), sent = 0, next = 0, verified = 0;
   const fail = (v, at) => console.warn(`[voice] ${model} WRONG VOICE (${v.reason}, score ${v.score}) at ${(at / 48000).toFixed(1)}s: "${text.slice(0, 60)}"`);
@@ -403,6 +556,100 @@ async function guardedStream(r, res, file, text, model) {
   return 'sent';
 }
 
+// ---- Azure Speech ----
+// Roman Urdu or English? (The page says which language she is speaking; for
+// background pre-generation it doesn't, so common Roman Urdu words decide.)
+const ROMAN_UR = new Set('hai hain hay aap ap apka apki apko kya kia main mein mai nahi nahin ke ki ka ko se par aur ya kar karein karna karte kijiye chahiye chahte chahenge hoga hogi ho raha rahi bata batayein shukriya theek bilkul jee ji abhi kaun kaise kitna kitni yeh woh wo hum humein liye sakti sakte saktay sakta zaroor naam mujhe meri mera'.split(' '));
+function isRomanUrdu(text) {
+  const w = text.toLowerCase().match(/[a-z]+/g) || [];
+  return w.length > 0 && w.filter(x => ROMAN_UR.has(x)).length / w.length >= 0.15;
+}
+// Urdu script for a Roman Urdu text: replies the model already wrote in both
+// scripts come from URDU_OF; anything else is converted once (one fast model
+// call) and remembered — standard sentences on disk.
+const SCRIPT_FILE = path.join(CACHE_DIR, 'urdu-script.json');
+const scriptCache = (() => { try { return JSON.parse(fs.readFileSync(SCRIPT_FILE, 'utf8')); } catch { return {}; } })();
+const scriptMem = new Map();
+async function urduScript(text, persist) {
+  let out = text, hit = false;
+  for (const [roman, urdu] of URDU_OF) if (out.includes(roman)) { out = out.replace(roman, ' ' + urdu + ' '); hit = true; }
+  if (!/[a-z]{2}/i.test(out.replace(/\b(UBL|ATM|CNIC|SMS|OTP|PKR|IBFT)\b/g, ''))) return { text: out, ms: 0 };
+  const key = text;
+  const known = scriptCache[key] || scriptMem.get(key);
+  if (known && !hit) return { text: known, ms: 0 };
+  const t0 = Date.now();
+  const r = await fetch(GEMINI + NLU_MODEL + ':generateContent', {
+    method: 'POST', headers: { 'x-goog-api-key': API_KEY, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: 'Rewrite the text in Urdu script for a text-to-speech voice. Roman Urdu becomes Urdu script; parts already in Urdu script stay as they are; English words, brand names and abbreviations are written as pronounced in Urdu script (UBL = یو بی ایل); numbers as Urdu words; phone numbers digit by digit in Urdu words. Keep the meaning and the punctuation. Output only the rewritten text.' }] },
+      contents: [{ role: 'user', parts: [{ text: out }] }],
+      generationConfig: { temperature: 0 }
+    })
+  });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error?.message || `Urdu script error ${r.status}`);
+  const urdu = (j.candidates?.[0]?.content?.parts?.[0]?.text || '').trim() || out;
+  if (!hit) {
+    if (persist) { scriptCache[key] = urdu; try { fs.writeFileSync(SCRIPT_FILE, JSON.stringify(scriptCache, null, 1)); } catch { } }
+    else { scriptMem.set(key, urdu); if (scriptMem.size > 300) scriptMem.delete(scriptMem.keys().next().value); }
+  }
+  return { text: urdu, ms: Date.now() - t0 };
+}
+const xmlEsc = t => t.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }[c]));
+const https = require('node:https');
+const azAgent = new https.Agent({ keepAlive: true, maxSockets: 8 });   // one TLS handshake, reused
+let azBusyUntil = 0;
+async function azureSpeak({ text, persist, lang }, res) {
+  const t0 = Date.now();
+  text = text.trim();
+  if (!text) return sendJson(res, 400, { error: 'Nothing to say' });
+  const ur = lang ? lang === 'ur' : (/[؀-ۿ]/.test(text) || isRomanUrdu(text));
+  const voice = ur ? AZ_VOICE.ur : AZ_VOICE.en;
+  const file = persist ? path.join(CACHE_DIR, crypto.createHash('sha1').update('azure|' + voice + '|' + text).digest('hex') + '.pcm') : null;
+  if (file && fs.existsSync(file)) {
+    res.writeHead(200, { 'content-type': 'application/octet-stream', 'cache-control': 'no-store', 'x-voice': 'disk' });
+    return res.end(fs.readFileSync(file));
+  }
+  if (Date.now() < azBusyUntil) return sendJson(res, 503, { error: 'Voice is busy, try again shortly' });
+  const { text: say, ms: scriptMs } = ur ? await urduScript(text, persist) : { text, ms: 0 };
+  const ssml = `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="${voice.slice(0, 5)}"><voice name="${voice}">${xmlEsc(say)}</voice></speak>`;
+  const tReq = Date.now();
+  await new Promise((resolve, reject) => {
+    const rq = https.request({
+      host: AZ_REGION + '.tts.speech.microsoft.com', path: '/cognitiveservices/v1', method: 'POST', agent: azAgent,
+      headers: { 'Ocp-Apim-Subscription-Key': AZ_KEY, 'Content-Type': 'application/ssml+xml', 'X-Microsoft-OutputFormat': 'raw-24khz-16bit-mono-pcm', 'User-Agent': 'ayesha-demo' }
+    }, az => {
+      if (az.statusCode !== 200) {
+        let body = ''; az.on('data', d => body += d); az.on('end', () => {
+          if (az.statusCode === 429) azBusyUntil = Date.now() + 3000;
+          console.warn(`[voice] azure ${az.statusCode}: ${body.slice(0, 200)}`);
+          sendJson(res, az.statusCode === 429 ? 503 : 502, { error: 'Voice error ' + az.statusCode }); resolve();
+        });
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/octet-stream', 'cache-control': 'no-store' });
+      const parts = []; let first = 0, odd = null;
+      az.on('data', d => {
+        if (!first) first = Date.now();
+        if (odd) { d = Buffer.concat([odd, d]); odd = null; }
+        if (d.length % 2) { odd = d.subarray(d.length - 1); d = d.subarray(0, d.length - 1); }
+        parts.push(d); res.write(d);
+      });
+      az.on('end', () => {
+        res.end();
+        console.log(`[timing] voice azure ${ur ? 'ur' : 'en'} first audio ${first - t0} ms (urdu script ${scriptMs} ms, azure ${first - tReq} ms), all ${Date.now() - t0} ms, ${text.length} chars`);
+        const audio = Buffer.concat(parts);
+        if (file && audio.length > 4800) { fs.writeFileSync(file + '.tmp', audio); fs.renameSync(file + '.tmp', file); }
+        resolve();
+      });
+      az.on('error', reject);
+    });
+    rq.on('error', reject);
+    res.on('close', () => rq.destroy());
+    rq.end(ssml);
+  });
+}
+
 http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   if (gate(req, res, url)) return;                  // password page (when SITE_PASSWORD is set)
@@ -411,15 +658,17 @@ http.createServer(async (req, res) => {
     try {
       if (url.pathname === '/api/transcribe') return await transcribe(req, res, url.search);
       if (url.pathname === '/api/understand') return sendJson(res, 200, await understand(await readJson(req)));
+      if (url.pathname === '/api/knowledge') return sendJson(res, 200, await knowledge(await readJson(req)));
+      if (url.pathname === '/api/case') return sendJson(res, 200, saveCase(await readJson(req)));
       if (url.pathname === '/api/bey') return sendJson(res, 200, await (AVATAR_PROVIDER === 'lemonslice' ? lemonSession() : beySession()));
       if (url.pathname === '/api/avatar-end') { await lemonEnd(String((await readJson(req)).session || '')); res.writeHead(204); return res.end(); }
       if (url.pathname === '/api/video-stats') {          // avatar video meter from the page, for diagnosis
-        console.log(new Date().toISOString().slice(11, 19), '[video]', JSON.stringify(await readJson(req)));
+        { const b = await readJson(req); console.log(new Date().toISOString().slice(11, 19), b.sync ? '[timing]' : '[video]', JSON.stringify(b)); }
         res.writeHead(204); return res.end();
       }
       if (url.pathname === '/api/speak') {
         const b = await readJson(req);
-        return await speak({ text: String(b.text || '').slice(0, 1500), persist: !!b.persist, background: !!b.background }, res);
+        return await speak({ text: String(b.text || '').slice(0, 1500), persist: !!b.persist, background: !!b.background, lang: b.lang === 'ur' || b.lang === 'en' ? b.lang : '' }, res);
       }
       return sendJson(res, 404, { error: 'Unknown endpoint' });
     } catch (e) {
@@ -431,6 +680,8 @@ http.createServer(async (req, res) => {
 
   // Lets the page know whether to connect the avatar early (AVATAR_PREWARM=off stops it).
   if (url.pathname === '/api/avatar-info') return sendJson(res, 200, { prewarm: AVATAR_VIDEO && AVATAR_PROVIDER === 'lemonslice' && process.env.AVATAR_PREWARM !== 'off' });
+  if (url.pathname === '/complaints') return casesPage(res);
+  if (url.pathname === '/complaints.csv') return casesCsv(res);
   if (url.pathname === '/api/stt-status') return sendJson(res, 200, { up: await sttUp() });
 
   let rel = decodeURIComponent(url.pathname);
@@ -443,4 +694,4 @@ http.createServer(async (req, res) => {
     res.writeHead(200, { 'content-type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream', 'cache-control': 'no-store' });
     res.end(data);
   });
-}).listen(PORT, () => console.log(`UBL demo running at http://localhost:${PORT}  (understand: ${NLU_MODEL}, voice: ${VOICE} via ${TTS_MODELS.length} TTS models, transcribe: Gemini 3.5 Transcribe via ${STT_URL})`));
+}).listen(PORT, () => console.log(`UBL demo running at http://localhost:${PORT}  (understand: ${NLU_MODEL}, voice: ${TTS_PROVIDER === 'azure' ? 'Azure ' + AZ_VOICE.ur + ' / ' + AZ_VOICE.en : VOICE + ' via ' + TTS_MODELS.length + ' TTS models'}, transcribe: Gemini 3.5 Transcribe via ${STT_URL}, knowledge base: ${kbOn() ? 'on' : 'off'})`));

@@ -44,14 +44,19 @@ const PLAYBOOK = [
   ['currency', /currency/i], ['smsAlerts', /sms/i], ['estatement', /e-statement/i], ['source', /^source$/i]
 ];
 
+// The page she works on: this one, or (inside the UBL chat widget) the form page
+// shown beside the widget, a same-site frame she reaches with attach().
+let W = window;
+const D = () => W.document;
+
 const text = el => (el?.innerText ?? el?.textContent ?? '').replace(/\s+/g, ' ').trim();
-const visible = el => !!el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
-const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const visible = el => !!el && el.getClientRects().length > 0 && W.getComputedStyle(el).visibility !== 'hidden';
+const $$ = (sel, root = D()) => [...root.querySelectorAll(sel)];
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 // Pauses that are only for show. When the page isn't visible (another tab,
 // window covered) the browser freezes animation and slows timers, so she
 // skips the show and acts at once — otherwise she would stall until it is seen.
-const pause = ms => (document.hidden ? Promise.resolve() : sleep(ms));
+const pause = ms => (D().hidden ? Promise.resolve() : sleep(ms));
 const slug = s => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 
 function keyFor(label, title) {
@@ -73,9 +78,9 @@ function typedKind(label, input) {
 /* ============================== Eyes ============================== */
 // Everything a person sees on the current screen.
 function read() {
-  const main = document.querySelector(SITE.screen);
+  const main = D().querySelector(SITE.screen);
   const title = text($$(SITE.title, main).find(visible));
-  const section = text(document.querySelector(SITE.section));
+  const section = text(D().querySelector(SITE.section));
   const counter = text(main?.querySelector(SITE.counter)).match(/(\d+)\s*\/\s*(\d+)/);
   const buttons = $$('button, a.btn, a[href="#"]', main).filter(visible);
   const s = {
@@ -122,27 +127,32 @@ function read() {
     s.fields.push({ key: keyFor(title, title), label: title, kind: 'upload', required: true,
       value: up.classList.contains('filled') ? 'uploaded' : '' });
   }
-  s.errors = $$(SITE.errors).filter(e => visible(e) && getComputedStyle(e).opacity !== '0').map(text).filter(Boolean);
+  s.errors = $$(SITE.errors).filter(e => visible(e) && W.getComputedStyle(e).opacity !== '0').map(text).filter(Boolean);
   return s;
 }
 
 // The element a field lives in (looked up fresh: the page re-draws often).
 function elementOf(key) {
-  const main = document.querySelector(SITE.screen), title = text($$(SITE.title, main).find(visible));
+  const main = D().querySelector(SITE.screen), title = text($$(SITE.title, main).find(visible));
   const group = main.querySelector(SITE.cards) || main.querySelector(SITE.choices) || main.querySelector(SITE.upload);
   if (group && keyFor(title, title) === key) return group;
   return $$(SITE.field, main).filter(visible).find(f => keyFor(text(f.querySelector('label')), title) === key) || null;
 }
 
 /* ============================ Cursor ============================ */
-const cursor = document.createElement('div');
-cursor.className = 'ay-cursor';
-cursor.innerHTML = `<svg viewBox="0 0 24 24" width="26" height="26"><path d="M4 2.5 20 11l-7 1.8L9.6 20z" fill="#0b73b8" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/></svg><span>Ayesha</span>`;
-const ring = document.createElement('div');
-ring.className = 'ay-ring';
-document.body.append(ring, cursor);
+let cursor, ring;
+function makeCursor() {
+  cursor?.remove(); ring?.remove();
+  cursor = D().createElement('div');
+  cursor.className = 'ay-cursor';
+  cursor.innerHTML = `<svg viewBox="0 0 24 24" width="26" height="26"><path d="M4 2.5 20 11l-7 1.8L9.6 20z" fill="#0b73b8" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/></svg><span>Ayesha</span>`;
+  ring = D().createElement('div');
+  ring.className = 'ay-ring';
+  D().body.append(ring, cursor);
+}
+makeCursor();
 
-let at = { x: innerWidth - 120, y: innerHeight - 160 }, ringEl = null;
+let at = { x: W.innerWidth - 120, y: W.innerHeight - 160 }, ringEl = null;
 const place = () => { cursor.style.transform = `translate(${at.x}px, ${at.y}px)`; };
 place();
 
@@ -152,7 +162,7 @@ function hide() { cursor.classList.remove('on'); pointAt(null); }
 // Glide along a gentle arc, quick in the middle and slow at both ends.
 function glide(x, y) {
   const from = { ...at }, dx = x - from.x, dy = y - from.y, dist = Math.hypot(dx, dy);
-  if (dist < 2 || document.hidden) { at = { x, y }; place(); return Promise.resolve(); }
+  if (dist < 2 || D().hidden) { at = { x, y }; place(); return Promise.resolve(); }
   const ms = Math.min(900, Math.max(280, 220 + dist * 0.55));
   const bend = Math.min(60, dist * 0.12), nx = -dy / dist * bend, ny = dx / dist * bend;
   const t0 = performance.now();
@@ -172,13 +182,13 @@ function glide(x, y) {
 // Bring an element on screen like a person scrolling to it.
 async function reveal(el) {
   const r = el.getBoundingClientRect();
-  if (r.top >= 70 && r.bottom <= innerHeight - 30) return;
-  if (document.hidden) { el.scrollIntoView({ block: 'center' }); return; }
+  if (r.top >= 70 && r.bottom <= W.innerHeight - 30) return;
+  if (D().hidden) { el.scrollIntoView({ block: 'center' }); return; }
   el.scrollIntoView({ behavior: 'smooth', block: 'center' });
   let last = -1;
   for (let i = 0; i < 25; i++) {                     // until the page stops moving
     await sleep(60);
-    if (document.hidden) break;
+    if (D().hidden) break;
     const top = el.getBoundingClientRect().top;
     if (Math.abs(top - last) < 0.5) break;
     last = top;
@@ -221,14 +231,14 @@ async function click(el) {
   const x = r.left + r.width / 2, y = r.top + Math.min(r.height / 2, 28);
   await glide(x, y);
   cursor.classList.add('press');
-  const opts = { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, button: 0 };
-  el.dispatchEvent(new PointerEvent('pointerdown', { ...opts, pointerType: 'mouse' }));
-  el.dispatchEvent(new MouseEvent('mousedown', opts));
+  const opts = { bubbles: true, cancelable: true, composed: true, view: W, clientX: x, clientY: y, button: 0 };
+  el.dispatchEvent(new W.PointerEvent('pointerdown', { ...opts, pointerType: 'mouse' }));
+  el.dispatchEvent(new W.MouseEvent('mousedown', opts));
   await pause(90);
-  el.dispatchEvent(new PointerEvent('pointerup', { ...opts, pointerType: 'mouse' }));
-  el.dispatchEvent(new MouseEvent('mouseup', opts));
+  el.dispatchEvent(new W.PointerEvent('pointerup', { ...opts, pointerType: 'mouse' }));
+  el.dispatchEvent(new W.MouseEvent('mouseup', opts));
   if (el.matches('input, textarea')) el.focus();
-  el.dispatchEvent(new MouseEvent('click', opts));
+  el.dispatchEvent(new W.MouseEvent('click', opts));
   cursor.classList.remove('press');
   await pause(160);                                  // let the page react, like a person would wait
 }
@@ -239,16 +249,16 @@ async function typeInto(el, value) {
   await click(el);
   if (el.value) {                                    // select what's there and delete it
     el.select();
-    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true }));
+    el.dispatchEvent(new W.KeyboardEvent('keydown', { key: 'Backspace', bubbles: true }));
     setValue(el, '');
-    el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+    el.dispatchEvent(new W.InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
     await pause(120);
   }
   for (const ch of value) {
-    el.dispatchEvent(new KeyboardEvent('keydown', { key: ch, bubbles: true }));
+    el.dispatchEvent(new W.KeyboardEvent('keydown', { key: ch, bubbles: true }));
     setValue(el, el.value + ch);
-    el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: ch }));
-    el.dispatchEvent(new KeyboardEvent('keyup', { key: ch, bubbles: true }));
+    el.dispatchEvent(new W.InputEvent('input', { bubbles: true, inputType: 'insertText', data: ch }));
+    el.dispatchEvent(new W.KeyboardEvent('keyup', { key: ch, bubbles: true }));
     await pause(45 + Math.random() * 55 + (ch === ' ' ? 40 : 0));
   }
 }
@@ -267,7 +277,7 @@ async function choose(key, option) {
     await pause(150);
     const opt = $$(SITE.option, elementOf(key) || dd).find(o => norm(o.textContent) === norm(option));
     if (!opt) return { error: `no option "${option}"` };
-    opt.scrollIntoView({ block: 'nearest', behavior: document.hidden ? 'auto' : 'smooth' });   // scroll inside the list
+    opt.scrollIntoView({ block: 'nearest', behavior: D().hidden ? 'auto' : 'smooth' });   // scroll inside the list
     await pause(250);
     await click(opt);
   } else {
@@ -300,7 +310,7 @@ function check(key) {
   return f?.value ? { ok: true, value: f.value } : { error: 'the field still looks empty' };
 }
 
-const button = re => $$('button, a.btn', document.querySelector(SITE.screen)).filter(visible).find(b => re.test(text(b)));
+const button = re => $$('button, a.btn', D().querySelector(SITE.screen)).filter(visible).find(b => re.test(text(b)));
 
 // Press the page's forward button, then see whether the page moved on.
 async function next() {
@@ -321,14 +331,40 @@ async function back() {
 
 // On the final review page: the section's "Edit" link.
 async function edit(section) {
-  const h = $$('h4', document.querySelector(SITE.screen)).find(h => norm(text(h)).startsWith(norm(section)));
+  const h = $$('h4', D().querySelector(SITE.screen)).find(h => norm(text(h)).startsWith(norm(section)));
   const a = h && $$('a', h).find(a => /edit/i.test(text(a)));
   if (!a) return false;
   await click(a);
   return true;
 }
 
+// Work on another page from now on (the form beside the widget), or back on this one.
+function attach(win = window) {
+  W = win;
+  makeCursor();
+  at = { x: W.innerWidth - 60, y: W.innerHeight / 2 };
+  place();
+  ringEl = null;
+}
+
+// Fill one box of a simple form (the complaint / callback / card forms) by hand:
+// type into a text box, or pick an entry of a list.
+async function fillBox(el, value) {
+  if (!el) return;
+  if (el.tagName === 'SELECT') {
+    await click(el);
+    Object.getOwnPropertyDescriptor(W.HTMLSelectElement.prototype, 'value').set.call(el, value);
+    el.dispatchEvent(new W.Event('input', { bubbles: true }));
+    el.dispatchEvent(new W.Event('change', { bubbles: true }));
+    await pause(200);
+    return;
+  }
+  await typeInto(el, value);
+  el.dispatchEvent(new W.Event('change', { bubbles: true }));
+}
+
 export const Web = {
+  attach, fillBox: hands(fillBox), pressBox: hands(click), get page() { return W; },
   read, elementOf, pointAt, show, hide, isActing,
   choose: hands(choose), type: hands(type), tick: hands(tick), next: hands(next), back: hands(back), edit: hands(edit)
 };
