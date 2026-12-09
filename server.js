@@ -102,7 +102,31 @@ async function kbCollections() {                 // topic collections that hold 
   return KB.collections;
 }
 
+// KB_SOURCE=local: the demo website's own content (kb/site.json, made by kb/build.js)
+// instead of the UBL bot's Qdrant database (which only answers inside UBL's network).
+// It is small, so every passage goes to her, the best matches for the question first.
+const KB_LOCAL = path.join(ROOT, 'kb', 'site.json');
+const kbLocal = () => (process.env.KB_SOURCE || '').toLowerCase() === 'local' && fs.existsSync(KB_LOCAL);
+let localKb = null;
+function localKnowledge(question, context) {
+  if (!localKb || localKb.at < fs.statSync(KB_LOCAL).mtimeMs) {
+    localKb = { at: fs.statSync(KB_LOCAL).mtimeMs, passages: JSON.parse(fs.readFileSync(KB_LOCAL, 'utf8')).passages };
+  }
+  const words = s => new Set(String(s).toLowerCase().match(/[a-z0-9]{3,}/g) || []);
+  const q = words(question), c = words(context);
+  const scored = localKb.passages.map(p => {
+    const w = words(p.topic + ' ' + p.product + ' ' + p.heading + ' ' + p.text);
+    let score = 0;
+    for (const x of q) if (w.has(x)) score += 1;
+    for (const x of c) if (w.has(x)) score += 0.2;
+    return { ...p, score: +score.toFixed(1) };
+  }).sort((a, b) => b.score - a.score);
+  console.log(`[kb] local: ${scored.length} passages, top ${scored[0]?.score ?? '-'} (${scored[0]?.heading ?? '-'})`);
+  return { passages: scored, local: true };
+}
+
 async function knowledge({ question, context }) {
+  if (kbLocal()) return localKnowledge(String(question || '').slice(0, 500), String(context || '').slice(0, 300));
   if (!kbOn()) return { passages: [], off: true };
   const q = String(question || '').slice(0, 500);
   if (!q.trim()) return { passages: [] };
@@ -252,6 +276,9 @@ const LEMON_API = 'https://lemonslice.com/api/liveai/sessions';
 const lemonSessions = new Set();
 const fail = (status, message) => Object.assign(new Error(message), { status });
 
+// How she moves while speaking (the standard model takes this only as a suggestion).
+const LEMON_CALM_PROMPT = 'a friendly professional bank officer explaining something to a customer, talking with natural, confident hand gestures: both hands lifted in front of her chest, open palms, moving in time with her words as she explains';
+
 async function lemonSession() {
   if (!AVATAR_VIDEO) throw fail(409, 'Avatar video is switched off (AVATAR_VIDEO=off)');
   if (!LEMON_KEY || !LIVEKIT_URL || !LIVEKIT_API_KEY || !LIVEKIT_API_SECRET) throw fail(404, 'LemonSlice not configured: set LEMONSLICE_API_KEY in .env');
@@ -264,8 +291,8 @@ async function lemonSession() {
     transport_type: 'livekit',
     properties: { livekit_url: LIVEKIT_URL, livekit_token: livekitToken({ identity: avatar, room, now, kind: 'agent', attributes: { 'lk.publish_on_behalf': me } }) },
     audio_sample_rate: 24000, aspect_ratio: '1x1', simulcast: true, idle_timeout: 120,
-    agent_prompt: 'a friendly bank officer who waves hello when greeting, and now and then raises one hand naturally while explaining, otherwise mostly still',
-    agent_idle_prompt: 'a friendly bank officer listening, hands relaxed'
+    agent_prompt: LEMON_CALM_PROMPT,
+    agent_idle_prompt: 'a friendly bank officer listening attentively, hands resting together, still'
   };
   // LEMONSLICE_MODEL=cwm-1 is the model with hand gestures and named actions.
   if (process.env.LEMONSLICE_MODEL) payload.model = process.env.LEMONSLICE_MODEL;
@@ -281,7 +308,12 @@ async function lemonSession() {
     body.append('image', new Blob([fs.readFileSync(LEMON_IMAGE)], { type }), path.basename(LEMON_IMAGE));
     body.append('payload', JSON.stringify({ ...payload, edit_image: false }));
   }
-  const r = await fetch(LEMON_API, { method: 'POST', headers, body });
+  // A dropped connection ("fetch failed": nothing came back) is tried once more after a second.
+  const r = await fetch(LEMON_API, { method: 'POST', headers, body }).catch(async e => {
+    console.warn('[lemonslice] could not reach LemonSlice (' + e.message + '), trying again');
+    await new Promise(ok => setTimeout(ok, 1000));
+    return fetch(LEMON_API, { method: 'POST', headers, body });
+  });
   const j = await r.json().catch(() => ({}));
   if (r.status === 402) throw fail(402, 'LemonSlice credits are used up');
   if (!r.ok) throw new Error('LemonSlice session failed (' + r.status + '): ' + JSON.stringify(j).slice(0, 300));
@@ -694,4 +726,4 @@ http.createServer(async (req, res) => {
     res.writeHead(200, { 'content-type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream', 'cache-control': 'no-store' });
     res.end(data);
   });
-}).listen(PORT, () => console.log(`UBL demo running at http://localhost:${PORT}  (understand: ${NLU_MODEL}, voice: ${TTS_PROVIDER === 'azure' ? 'Azure ' + AZ_VOICE.ur + ' / ' + AZ_VOICE.en : VOICE + ' via ' + TTS_MODELS.length + ' TTS models'}, transcribe: Gemini 3.5 Transcribe via ${STT_URL}, knowledge base: ${kbOn() ? 'on' : 'off'})`));
+}).listen(PORT, () => console.log(`UBL demo running at http://localhost:${PORT}  (understand: ${NLU_MODEL}, voice: ${TTS_PROVIDER === 'azure' ? 'Azure ' + AZ_VOICE.ur + ' / ' + AZ_VOICE.en : VOICE + ' via ' + TTS_MODELS.length + ' TTS models'}, transcribe: Gemini 3.5 Transcribe via ${STT_URL}, knowledge base: ${kbLocal() ? 'local (kb/site.json)' : kbOn() ? 'on' : 'off'})`));

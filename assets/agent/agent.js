@@ -45,7 +45,8 @@ const ICON = {
   speaker: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16 9a4 4 0 0 1 0 6M19 6a8 8 0 0 1 0 12"/></svg>',
   speakerOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="m17 9 5 6M22 9l-5 6"/></svg>',
   hang: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 9c-3.2 0-6.2.9-8.6 2.5-.6.4-.8 1.2-.5 1.9l1.2 2.3c.3.6 1.1.9 1.7.6l2.6-1.1c.5-.2.8-.8.7-1.3l-.3-1.8c2-.6 4.4-.6 6.4 0l-.3 1.8c-.1.5.2 1.1.7 1.3l2.6 1.1c.6.3 1.4 0 1.7-.6l1.2-2.3c.3-.7.1-1.5-.5-1.9C18.2 9.9 15.2 9 12 9z"/></svg>',
-  send: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M3.4 20.4 21 12 3.4 3.6 3.4 10l12.6 2-12.6 2z"/></svg>'
+  send: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M3.4 20.4 21 12 3.4 3.6 3.4 10l12.6 2-12.6 2z"/></svg>',
+  menu: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/></svg>'
 };
 
 document.body.insertAdjacentHTML('beforeend', `
@@ -79,6 +80,8 @@ document.body.insertAdjacentHTML('beforeend', `
   <div class="ay-case" id="ayCase" hidden></div>
   <div class="ay-chips" id="ayChips" hidden></div>
   <form class="ay-input" id="ayForm" autocomplete="off">
+    <div class="ay-menu" id="ayMenu" role="menu" aria-label="What I can help with" hidden></div>
+    <button type="button" class="ay-menubtn" id="ayMenuBtn" aria-label="Show options" aria-haspopup="menu" aria-expanded="false" hidden>${ICON.menu}</button>
     <input id="ayText" placeholder="Type your message…" aria-label="Message">
     <button type="submit" class="ay-send" aria-label="Send">${ICON.send}</button>
     <button type="button" class="ay-micbtn" id="ayMic" aria-label="Microphone">${ICON.micOff}</button>
@@ -386,11 +389,13 @@ function startBey() {
       const videoReady = new Promise(resolve => {
         room.on(RoomEvent.TrackSubscribed, (track, pub, p) => {
           if (p.identity !== avatarIdentity) return;
-          // A 0.3 s playback buffer for her video and voice (both, to keep lip-sync):
-          // frames arrive unevenly (gaps vary 20-36 ms around 50 ms) and WebRTC keeps
-          // only ~10 ms by default, so they played in clumps; the buffer evens them out
-          // and gives lost packets time to be resent instead of freezing the picture.
-          try { track.setPlayoutDelay(0.3); } catch { }
+          // A small playback buffer for her video and voice (both, to keep lip-sync):
+          // WebRTC keeps only ~10 ms by default, so uneven frames played in clumps.
+          // It starts at 0.1 s (every 0.1 s added here is 0.1 s more before she
+          // answers); watchVideo() raises it to 0.3 s if frames arrive unevenly
+          // or the picture freezes, so lost packets have time to be resent.
+          bey.tracks = [...(bey.tracks || []).filter(t => t.mediaStreamTrack?.readyState === 'live'), track];
+          try { track.setPlayoutDelay(PLAYOUT.low); } catch { }
           if (track.kind === 'video') {
             try { pub.setVideoQuality(QUALITY.HIGH); } catch { }
             track.attach(ui.faceVideo); watchVideo(track, room, pub); resolve();
@@ -431,6 +436,8 @@ function startBey() {
       mark('room');
       await Promise.race([videoReady, new Promise((_, no) => setTimeout(() => no(new Error('avatar did not join')), 25000))]);
       mark('video');
+      await sharpVideo();                              // keep her photo up until the picture is at full quality
+      mark('sharp');
       await Promise.race([botReady, new Promise(r => setTimeout(r, 8000))]);
       mark('ready');
       fetch('/api/video-stats', { method: 'POST', body: JSON.stringify({ connect: times }) }).catch(() => { });
@@ -451,13 +458,30 @@ function startBey() {
   return bey.starting;
 }
 
+// The avatar's video starts on its smallest layer (blurry) and steps up to the top one
+// (960 px for LemonSlice, 1080 for Beyond Presence) a second or two later. She is only
+// shown once the top layer is playing and has settled; on a connection that can't carry
+// it, after 6 s she is shown as she is.
+async function sharpVideo() {
+  const v = ui.faceVideo, t0 = performance.now();
+  let best = 0, since = t0;
+  while (performance.now() - t0 < 6000) {
+    if (v.videoWidth > best) { best = v.videoWidth; since = performance.now(); }
+    if (best >= 900 && performance.now() - since > 600) return;
+    await new Promise(r => setTimeout(r, 100));
+  }
+  console.warn('[ayesha] avatar video did not reach full quality in time: ' + v.videoWidth + 'x' + v.videoHeight);
+}
+
 // Video meter: every 5 s, how smoothly the avatar video is arriving and
 // playing. Kept in window.ayeshaVideoStats (and the console) for diagnosis:
 // low fps / packet loss = network; dropped frames with good fps = this PC.
 // LiveKit's video layers (its VideoQuality enum).
 const QUALITY = { LOW: 0, MEDIUM: 1, HIGH: 2 };
+// Playback buffer (s): low while frames arrive evenly, high once they don't.
+const PLAYOUT = { low: 0.1, high: 0.3 };
 function watchVideo(track, room, pub) {
-  let prev = null, quality = QUALITY.HIGH, bad = 0;
+  let prev = null, buffer = PLAYOUT.low;
   const timer = setInterval(async () => {
     if (bey.room !== room) return clearInterval(timer);
     try {
@@ -480,19 +504,23 @@ function watchVideo(track, room, pub) {
             - ((s.totalInterFrameDelay - prev.totalInterFrameDelay) / (s.framesDecoded - prev.framesDecoded)) ** 2))) : null,
           bufferMs: s.jitterBufferEmittedCount ? Math.round(1000 * s.jitterBufferDelay / s.jitterBufferEmittedCount) : null
         };
-        // Too much for this connection (lost packets or new freezes in two
-        // reports in a row): step down one layer, once, rather than stutter.
-        if (prev && quality === QUALITY.HIGH) {
-          const lost = (s.packetsLost || 0) - (prev.packetsLost || 0), got = (s.packetsReceived || 0) - (prev.packetsReceived || 0);
-          const struggling = (got > 0 && lost / (lost + got) > 0.02) || (s.freezeCount || 0) > (prev.freezeCount || 0);
-          bad = struggling ? bad + 1 : 0;
-          if (bad >= 2) {
-            quality = QUALITY.MEDIUM;
-            try { pub?.setVideoQuality(QUALITY.MEDIUM); } catch { }
-            console.warn('[ayesha] avatar video: connection struggling at full quality, stepping down one layer');
-          }
+        // Always ask for the top layer. A short dip on the connection makes LiveKit's
+        // server send a smaller layer for a moment, and it moves back up by itself once
+        // the connection recovers. (She used to be switched to the 360 px layer for the
+        // rest of the call after one such dip.) If the picture is below full size, the
+        // top layer is asked for again, in case the request was lost.
+        if (s.frameWidth && s.frameWidth < 900) {
+          try { pub?.setVideoQuality(QUALITY.HIGH); } catch { }
+          console.info('[ayesha] avatar video below full size (' + s.frameWidth + ' px), asking for the top layer again');
         }
-        stats.layer = quality === QUALITY.HIGH ? 'high' : 'medium';
+        // Frames arriving unevenly or a new freeze: a bigger buffer first (keeps full
+        // quality, costs 0.2 s of delay).
+        if (prev && buffer === PLAYOUT.low && (stats.frameGapJitterMs > 25 || (s.freezeCount || 0) > (prev.freezeCount || 0))) {
+          buffer = PLAYOUT.high;
+          (bey.tracks || []).forEach(t => { try { t.setPlayoutDelay(PLAYOUT.high); } catch { } });
+          console.warn('[ayesha] avatar video: uneven frames, playback buffer raised to ' + PLAYOUT.high + ' s');
+        }
+        stats.playoutS = buffer;
         prev = s;
         window.ayeshaVideoStats = stats;
         console.info('[ayesha] avatar video', JSON.stringify(stats));
@@ -1185,7 +1213,7 @@ async function homeTurn(text) {
   if (!r.ok) throw new Error(j.error || 'understand failed');
   if (j.language === 'en' || j.language === 'ur') conv.lang = j.language;
   if (j.intent === 'open_account') {
-    await enterForm(ACCOUNT_IDS.includes(j.account) ? j.account : 'asaan');
+    await applyFor(ACCOUNT_IDS.includes(j.account) ? j.account : 'asaan');
     return askChoice(T().openingForm);
   }
   if (j.intent === 'complaint' || j.intent === 'callback' || j.intent === 'apply_card') return startCase(j.intent === 'apply_card' ? 'card' : j.intent, text, j.intent === 'complaint' && !!j.urgent);
@@ -1510,11 +1538,48 @@ function caseCard() {
 // panel, mic, audio and avatar session stay connected.
 let formOpen = !HOME;
 let formSide = false;
-async function enterForm(account) {
+
+// She opens an account the way a person does: her cursor goes to the account's
+// card in the "Select Account" list (paging the list with its arrows if the card
+// is out of view), and clicks its "Apply Now" button. Only where there is no
+// such page to click (inside the UBL chat widget) is the form opened beside it.
+async function applyFor(account) {
   if (formOpen) return;
+  const card = HOME && document.querySelector(`.acct-card[data-id="${account}"]`);
+  const apply = card?.querySelector('a.btn-primary[href*="form.html"]');
+  if (!apply) return enterForm(`form.html?account-type=${account}`);
+  Web.show();
+  const box = card.parentElement.parentElement;          // the window the cards slide through
+  const inView = () => { const c = card.getBoundingClientRect(), b = box.getBoundingClientRect(); return c.left >= b.left - 2 && c.right <= b.right + 2; };
+  const arrow = document.getElementById('next');
+  for (let i = 0; i < 6 && !inView() && arrow; i++) {
+    await Web.pressBox(arrow);
+    await new Promise(r => setTimeout(r, 450));          // the list slides
+  }
+  await Web.pressBox(apply);                              // the click opens the form (see the link handler below)
+  for (let i = 0; i < 50 && !formOpen; i++) await new Promise(r => setTimeout(r, 100));
+  if (!formOpen) await enterForm(apply.getAttribute('href'));   // the click did nothing: open it anyway
+  while (formOpening) await new Promise(r => setTimeout(r, 100));
+}
+
+// The home page's links to the account form ("Apply for a Bank Account", "Apply
+// Now", "Resume", "Track"), clicked by the customer or by Ayesha's cursor while
+// a conversation is on: the form opens in this same page, so the call with her
+// stays connected. With no conversation they work as plain links.
+if (HOME && !EMBED) document.addEventListener('click', e => {
+  const a = e.target.closest?.('a[href*="form.html"]');
+  if (!a || !conv.active || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey) return;
+  e.preventDefault();
+  enterForm(a.getAttribute('href'));
+}, true);
+
+let formOpening = false;
+async function enterForm(href) {
+  if (formOpen) return;
+  const account = new URL(href, location.href).searchParams.get('account-type') || 'asaan';
   if (await openSide('account', `&account-type=${account}`)) { formOpen = true; formSide = true; Web.show(); return; }
-  formOpen = true;
-  history.pushState({ ayForm: true }, '', `form.html?account-type=${account}`);
+  formOpen = true; formOpening = true;
+  history.pushState({ ayForm: true }, '', href);
   addEventListener('popstate', () => location.reload());   // browser Back: go to the real home page
   document.title = 'Account Opening Form';
   const css = document.createElement('link');
@@ -1533,6 +1598,7 @@ async function enterForm(account) {
 <main id="screen"></main>`);
   await import('../form.js');                          // the bank's form renders itself into <main>
   await new Promise(r => setTimeout(r, 300));          // let it paint before she reads it
+  formOpening = false;
 }
 
 async function understand(text) {
@@ -2531,13 +2597,31 @@ setInterval(() => {
   const kind = chipsNow();
   if (ui.chips.dataset.kind === kind) return;
   ui.chips.dataset.kind = kind;
-  ui.chips.hidden = !kind;
-  ui.chips.innerHTML = (CHIPS[kind] || []).map(([label, text, main]) =>
+  const buttons = (CHIPS[kind] || []).map(([label, text, main]) =>
     `<button type="button" class="${main ? 'main' : ''}" data-say="${text.replace(/"/g, '&quot;')}">${label}</button>`).join('');
+  // What she can help with (home page): tucked into a menu behind the button left of
+  // the message box, so it doesn't take up the panel. Quick answers to the question
+  // she has just asked (inside the form) stay as buttons above the box.
+  const inMenu = kind === 'home';
+  ui.chips.hidden = !kind || inMenu;
+  ui.chips.innerHTML = inMenu ? '' : buttons;
+  menuBtn.hidden = !inMenu;
+  menu.innerHTML = inMenu ? buttons.replaceAll('<button type="button"', '<button type="button" role="menuitem"') : '';
+  if (!inMenu) showMenu(false);
 }, 150);
-ui.chips.onclick = e => {
+const menu = $('ayMenu'), menuBtn = $('ayMenuBtn');
+function showMenu(on) {
+  menu.hidden = !on;
+  menuBtn.classList.toggle('on', on);
+  menuBtn.setAttribute('aria-expanded', on);
+}
+menuBtn.onclick = () => showMenu(menu.hidden);
+document.addEventListener('click', e => { if (!menu.hidden && !e.target.closest('#ayMenu, #ayMenuBtn')) showMenu(false); }, true);
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !menu.hidden) { showMenu(false); menuBtn.focus(); } });
+ui.chips.onclick = menu.onclick = e => {
   const b = e.target.closest('button[data-say]');
   if (!b || !conv.active) return;
+  showMenu(false);
   if (conv.busy && speaking()) { conv.hushed = true; stopAudio(); }   // a tap answers now: she stops talking
   sendText(b.dataset.say);
 };

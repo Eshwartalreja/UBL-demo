@@ -230,6 +230,28 @@ body.ay-open .ay-fmic { bottom: 24px; }
 .ay-chips button.main { background: var(--ubl-blue); color: #fff; }
 .ay-chips button:active { transform: scale(.97); }
 
+/* ---------- Options menu (the button left of the message box) ---------- */
+.ay-input { position: relative; }
+.ay-menubtn {
+  width: 42px; height: 42px; border-radius: 50%; border: 1.5px solid #dbe4eb; background: #fff; color: var(--ubl-blue);
+  cursor: pointer; display: grid; place-items: center; flex-shrink: 0; transition: background .15s, color .15s, border-color .15s;
+}
+.ay-menubtn[hidden] { display: none; }
+.ay-menubtn svg { width: 18px; height: 18px; }
+.ay-menubtn:hover, .ay-menubtn.on { background: var(--ubl-blue); border-color: var(--ubl-blue); color: #fff; }
+.ay-menu {
+  position: absolute; left: 12px; bottom: calc(100% + 6px); z-index: 5; min-width: 220px; padding: 6px;
+  display: flex; flex-direction: column; gap: 2px; background: #fff; border: 1px solid #e3ebf1; border-radius: 14px;
+  box-shadow: 0 10px 28px rgba(0, 40, 80, .16); animation: ay-pop .18s var(--ay-ease); transform-origin: bottom left;
+}
+.ay-menu[hidden] { display: none; }
+.ay-menu button {
+  text-align: left; padding: 10px 12px; border: 0; border-radius: 10px; background: transparent; cursor: pointer;
+  font: 500 14px/1.3 Poppins, sans-serif; color: #1d2b36;
+}
+.ay-menu button:hover, .ay-menu button:focus-visible { background: #eef4fa; color: var(--ubl-blue); outline: none; }
+.ay-menu button.main { color: var(--ubl-blue); font-weight: 600; }
+
 @media (max-width: 860px) {
   .ay-fmic { right: 16px; bottom: 190px; }          /* above the launcher card */
   body.ay-open .ay-fmic { bottom: calc(62vh + 12px); }   /* above the bottom sheet */
