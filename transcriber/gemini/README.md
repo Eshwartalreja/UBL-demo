@@ -1,9 +1,9 @@
 # Urdu + English Transcriber (Gemini 3.5 Transcribe)
 
 Speech to text for Pakistani Urdu, English, and both mixed. This is the main transcriber
-of the UBL Agent: the project's `start.command` runs it on port 8766. To use it on its own,
-double-click **Start Transcriber.command**, then press the red button and speak. The
-Gemini API key comes from the project's `.env`.
+of the UBL Agent: the project's `start.command` runs it on port 8766 (its test page:
+http://localhost:8766, press the red button and speak). The Gemini API key comes from the
+project's `.env`.
 
 - **Roman Urdu + English** (default): "Aap ka account kholne mein madad ke liye yahan hoon."
 - **اردو script**: "آپ کا اکاؤنٹ کھولنے میں مدد کے لیے یہاں ہوں۔"
@@ -31,6 +31,3 @@ Gemini API key comes from the project's `.env`.
 | Time per phrase | ~1.2 s (local) | ~2.1 s |
 
 Gemini 3.8 Flash, 3.5 Flash and 3.1 Pro were equally accurate but 2-3.5x slower.
-
-Re-run: `python3 evaluate.py <testset.json> name` (Roman) and
-`python3 evaluate_urdu_script.py testsets/fleurs_ur_pk/testset.json gemini` (Urdu script).

@@ -8,10 +8,11 @@
                          (STT_URL, default http://127.0.0.1:8766; start.command runs it). It
                          falls back to offline Whisper (transcriber/whisper, port 8765) on its own.
    GET  /api/stt-status  is that transcriber up?
-   POST /api/bey         LiveKit room + Beyond Presence avatar (realistic face;
-                         needs BEY_API_KEY and LIVEKIT_URL/_API_KEY/_API_SECRET)
+   POST /api/bey         LiveKit room + LemonSlice talking avatar (needs
+                         LEMONSLICE_API_KEY and LIVEKIT_URL/_API_KEY/_API_SECRET)
    POST /api/understand  what did the customer mean? (fast text model,
                          structured JSON answer)
+   POST /api/knowledge   passages from the demo website's content (kb/site.json)
    POST /api/speak       Ayesha's voice: streams 24 kHz 16-bit PCM for a text,
                          always the same voice. Every piece of audio is checked
                          by the voice guard (voice-guard/) before it is sent.
@@ -52,61 +53,18 @@ const GEMINI = process.env.GEMINI_BASE || 'https://generativelanguage.googleapis
 const TTS_MODELS = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts', 'gemini-3.1-flash-tts-preview'];
 const TTS_PER_MINUTE = 9;
 
-// TTS_PROVIDER=azure: Azure Speech instead of Gemini TTS. Azure always speaks in
-// the voice asked for, so the voice guard (and its wait for the whole sentence)
-// is skipped and audio streams as it is made. Urdu is spoken from Urdu script
-// (the Urdu voice cannot read Roman Urdu); see urduScript().
-const TTS_PROVIDER = (process.env.TTS_PROVIDER || 'gemini').toLowerCase();
-const AZ_KEY = process.env.AZURE_SPEECH_KEY || '', AZ_REGION = process.env.AZURE_SPEECH_REGION || 'eastus2';
-const AZ_VOICE = { ur: process.env.AZURE_VOICE_UR || 'ur-PK-UzmaNeural', en: process.env.AZURE_VOICE_EN || 'en-IN-NeerjaNeural' };
-if (TTS_PROVIDER === 'azure' && !AZ_KEY) { console.error('TTS_PROVIDER=azure needs AZURE_SPEECH_KEY'); process.exit(1); }
-
-// Beyond Presence: realistic talking face via a LiveKit room (preferred when configured).
-// Needs BEY_API_KEY + LiveKit Cloud credentials; BEY_AVATAR_ID picks the face.
-// AVATAR_VIDEO=off in .env switches the talking-face video off (voice only, no
-// Beyond Presence credits used). Remove the line or set it to "on" to bring it back.
+// The talking avatar (LemonSlice) joins a LiveKit room with the page.
+// AVATAR_VIDEO=off in .env switches the video off (voice only, no LemonSlice
+// credits used). Remove the line or set it to "on" to bring it back.
 const AVATAR_VIDEO = (process.env.AVATAR_VIDEO || 'on').toLowerCase() !== 'off';
-const BEY_API_KEY = process.env.BEY_API_KEY || '';
-const BEY_AVATAR_ID = process.env.BEY_AVATAR_ID || '694c83e2-8895-4a98-bd16-56332ca3f449';   // default: "Nelly - Office"
 const LIVEKIT_URL = process.env.LIVEKIT_URL || '';
 const LIVEKIT_API_KEY = process.env.LIVEKIT_API_KEY || '';
 const LIVEKIT_API_SECRET = process.env.LIVEKIT_API_SECRET || '';
 
-// ---- Knowledge base: the same documents the UBL bot uses (Odin bot builder ->
-// Qdrant). The question is embedded with the same Azure OpenAI model the
-// documents were embedded with, then every topic collection is searched and
-// the best passages go back to the page, which gives them to the answer model.
-const KB = {
-  qdrant: (process.env.KB_QDRANT_URL || '').replace(/\/$/, ''),
-  qdrantKey: process.env.KB_QDRANT_API_KEY || '',
-  prefix: process.env.KB_COLLECTION_PREFIX || '',
-  embedUrl: process.env.KB_EMBED_ENDPOINT
-    ? `${process.env.KB_EMBED_ENDPOINT.replace(/\/$/, '')}/openai/deployments/${process.env.KB_EMBED_DEPLOYMENT || 'text-embedding-3-large'}/embeddings?api-version=${process.env.KB_EMBED_API_VERSION || '2024-02-01'}`
-    : '',
-  embedKey: process.env.KB_EMBED_KEY || '',
-  collections: null, listedAt: 0
-};
-const kbOn = () => !!(KB.qdrant && KB.prefix && KB.embedUrl && KB.embedKey);
-const qdrant = (p, body) => fetch(KB.qdrant + p, {
-  method: body ? 'POST' : 'GET', signal: AbortSignal.timeout(5000),
-  headers: { 'api-key': KB.qdrantKey, 'content-type': 'application/json' },
-  ...(body ? { body: JSON.stringify(body) } : {})
-}).then(async r => { const j = await r.json(); if (!r.ok) throw new Error('Qdrant ' + r.status + ': ' + JSON.stringify(j).slice(0, 150)); return j.result; });
-
-async function kbCollections() {                 // topic collections that hold documents (re-listed every 10 min)
-  if (KB.collections && Date.now() - KB.listedAt < 600e3) return KB.collections;
-  const all = (await qdrant('/collections')).collections.map(c => c.name).filter(n => n.startsWith(KB.prefix));
-  const sizes = await Promise.all(all.map(n => qdrant('/collections/' + encodeURIComponent(n)).then(i => i.points_count || 0, () => 0)));
-  KB.collections = all.filter((n, i) => sizes[i] > 0);
-  KB.listedAt = Date.now();
-  return KB.collections;
-}
-
-// KB_SOURCE=local: the demo website's own content (kb/site.json, made by kb/build.js)
-// instead of the UBL bot's Qdrant database (which only answers inside UBL's network).
-// It is small, so every passage goes to her, the best matches for the question first.
+// ---- Knowledge base: the demo website's own content (kb/site.json, made by
+// kb/build.js; run it again when the website changes). It is small, so every
+// passage goes to her, the best matches for the question first.
 const KB_LOCAL = path.join(ROOT, 'kb', 'site.json');
-const kbLocal = () => (process.env.KB_SOURCE || '').toLowerCase() === 'local' && fs.existsSync(KB_LOCAL);
 let localKb = null;
 function localKnowledge(question, context) {
   if (!localKb || localKb.at < fs.statSync(KB_LOCAL).mtimeMs) {
@@ -126,38 +84,8 @@ function localKnowledge(question, context) {
 }
 
 async function knowledge({ question, context }) {
-  if (kbLocal()) return localKnowledge(String(question || '').slice(0, 500), String(context || '').slice(0, 300));
-  if (!kbOn()) return { passages: [], off: true };
-  const q = String(question || '').slice(0, 500);
-  if (!q.trim()) return { passages: [] };
-  const t0 = Date.now();
-  const er = await fetch(KB.embedUrl, {
-    method: 'POST', signal: AbortSignal.timeout(8000),
-    headers: { 'api-key': KB.embedKey, 'content-type': 'application/json' },
-    body: JSON.stringify({ input: (context ? `Previous answer: ${String(context).slice(0, 300)}\n` : '') + `Question: ${q}` })
-  });
-  const ej = await er.json();
-  if (!er.ok) throw new Error('Embedding failed: ' + (ej.error?.message || er.status));
-  const vector = ej.data[0].embedding;
-  const cols = await kbCollections();
-  const hits = (await Promise.all(cols.map(c =>
-    qdrant(`/collections/${encodeURIComponent(c)}/points/search`, { vector, limit: 3, with_payload: true }).catch(() => [])
-  ))).flat().sort((a, b) => b.score - a.score);
-  const seen = new Set(), passages = [];
-  for (const h of hits) {
-    const p = h.payload || {};
-    let text = '';
-    try { text = JSON.parse(p._node_content || '{}').text || ''; } catch { /* no text */ }
-    if (!text || seen.has(text)) continue;
-    seen.add(text);
-    passages.push({
-      score: +h.score.toFixed(3), topic: p.topic, product: [p.sub_topic, p.sub_sub_topic].filter(Boolean).join(' / '),
-      heading: [p.Heading_1, p.Heading_2].filter(Boolean).join(' / '), text: text.slice(0, 1800)
-    });
-    if (passages.length === 5) break;
-  }
-  console.log(`[kb] ${passages.length} passages in ${Date.now() - t0} ms, top ${passages[0]?.score ?? '-'} (${passages[0]?.topic ?? '-'})`);
-  return { passages };
+  if (!fs.existsSync(KB_LOCAL)) return { passages: [], off: true };
+  return localKnowledge(String(question || '').slice(0, 500), String(context || '').slice(0, 300));
 }
 
 const CACHE_DIR = path.join(ROOT, 'voice-cache');
@@ -207,7 +135,7 @@ async function googleNow() {
   return Date.now();
 }
 
-// ---- /api/bey: a private LiveKit room with a Beyond Presence avatar in it.
+// ---- /api/bey: a private LiveKit room with the LemonSlice avatar in it.
 // The page joins as "ayesha" and streams Ayesha's voice to the avatar
 // (LiveKit's standard avatar protocol); the avatar publishes lip-synced
 // video + audio back into the room on Ayesha's behalf.
@@ -224,66 +152,27 @@ function livekitToken({ identity, room, now, kind, attributes }) {
   return body + '.' + crypto.createHmac('sha256', LIVEKIT_API_SECRET).update(body).digest('base64url');
 }
 
-// When the account's avatar minutes are used up, say so at once (for 5 minutes)
-// instead of asking Beyond Presence again: each refusal takes ~3 s.
-let beyNoMinutesUntil = 0;
-const noMinutes = () => { const e = new Error('Beyond Presence avatar minutes are used up (usage limit reached)'); e.status = 402; return e; };
-
-async function beySession() {
-  if (Date.now() < beyNoMinutesUntil) throw noMinutes();
-  if (!AVATAR_VIDEO) { const e = new Error('Avatar video is switched off (AVATAR_VIDEO=off)'); e.status = 409; throw e; }
-  if (!BEY_API_KEY || !LIVEKIT_URL || !LIVEKIT_API_KEY || !LIVEKIT_API_SECRET) {
-    const e = new Error('Beyond Presence / LiveKit not configured'); e.status = 404; throw e;
-  }
-  const now = await googleNow();                       // this PC's clock is skewed; tokens use Google's time
-  const room = 'ayesha-' + crypto.randomBytes(6).toString('hex');
-  const me = 'ayesha', avatar = 'bey-avatar';
-  // Full quality: the avatar's own frame size (1080p for most avatars) and a
-  // generous bitrate for that top layer, so the face is sharp.
-  const HD = { video_resolution: 'native', max_video_bitrate_bps: 4000000 };
-  const open = extra => fetch('https://api.bey.dev/v1/sessions', {
-    method: 'POST',
-    headers: { 'x-api-key': BEY_API_KEY, 'content-type': 'application/json' },
-    body: JSON.stringify({
-      transport: 'livekit', avatar_id: BEY_AVATAR_ID, url: LIVEKIT_URL,
-      token: livekitToken({ identity: avatar, room, now, kind: 'agent', attributes: { 'lk.publish_on_behalf': me } }),
-      ...extra
-    })
-  });
-  let r = await open(HD);
-  if (r.status === 422 || r.status === 400) {            // quality options not accepted: open it as before
-    console.warn('[bey] HD options refused (' + r.status + '), opening the session with defaults');
-    r = await open({});
-  }
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok && (r.status === 402 || /usage limit|upgrade your plan|insufficient (credits|balance)/i.test(JSON.stringify(j)))) {
-    beyNoMinutesUntil = Date.now() + 5 * 60e3;
-    throw noMinutes();
-  }
-  if (!r.ok) throw new Error('Beyond Presence session failed: ' + JSON.stringify(j).slice(0, 200));
-  return { url: LIVEKIT_URL, token: livekitToken({ identity: me, room, now, kind: 'agent' }), avatarIdentity: avatar, avatarId: BEY_AVATAR_ID };
-}
-
-// ---- LemonSlice (test): a talking avatar with hand gestures, used instead of Beyond
-// Presence when AVATAR_PROVIDER=lemonslice. Same LiveKit room and audio protocol.
-// The face comes from a square portrait on disk if there is one, else LEMONSLICE_AGENT_ID.
+// ---- LemonSlice: the talking avatar, with hand gestures, animated from the square
+// portrait in assets/avatar/lemonslice.jpg (LEMONSLICE_IMAGE picks another).
 // LemonSlice's docs recommend their LiveKit SDK for this; we call the API directly.
-const AVATAR_PROVIDER = (process.env.AVATAR_PROVIDER || 'bey').toLowerCase();
 const LEMON_KEY = process.env.LEMONSLICE_API_KEY || '';
-const LEMON_AGENT_ID = process.env.LEMONSLICE_AGENT_ID || '';
 const LEMON_IMAGE = path.resolve(ROOT, process.env.LEMONSLICE_IMAGE || 'assets/avatar/lemonslice.jpg');
 const LEMON_API = 'https://lemonslice.com/api/liveai/sessions';
 const lemonSessions = new Set();
 const fail = (status, message) => Object.assign(new Error(message), { status });
 
-// How she moves while speaking (the standard model takes this only as a suggestion).
-const LEMON_CALM_PROMPT = 'a friendly professional bank officer explaining something to a customer, talking with natural, confident hand gestures: both hands lifted in front of her chest, open palms, moving in time with her words as she explains';
+// How she moves while speaking and while listening. The standard model takes these
+// only as gentle suggestions about her overall manner (LemonSlice has no setting for
+// blinking). Naming eyes or blinking, even to say "rarely", seemed to draw more of it, so
+// they describe a calm, composed person with a steady, focused gaze instead.
+const LEMON_MANNER = 'calm, composed and serene, with a steady, focused gaze held on the viewer, a relaxed and still face';
+const LEMON_CALM_PROMPT = 'a ' + LEMON_MANNER + ' professional bank officer explaining something to a customer, with natural, confident hand gestures: both hands lifted in front of her chest, open palms, moving in time with her words';
+const LEMON_IDLE_PROMPT = 'a ' + LEMON_MANNER + ' bank officer listening attentively, hands resting together, still';
 
 async function lemonSession() {
   if (!AVATAR_VIDEO) throw fail(409, 'Avatar video is switched off (AVATAR_VIDEO=off)');
   if (!LEMON_KEY || !LIVEKIT_URL || !LIVEKIT_API_KEY || !LIVEKIT_API_SECRET) throw fail(404, 'LemonSlice not configured: set LEMONSLICE_API_KEY in .env');
-  const agentId = fs.existsSync(LEMON_IMAGE) ? '' : LEMON_AGENT_ID;   // a picture on disk wins
-  if (!agentId && !fs.existsSync(LEMON_IMAGE)) throw fail(404, 'No avatar picture: save a square portrait as ' + path.relative(ROOT, LEMON_IMAGE));
+  if (!fs.existsSync(LEMON_IMAGE)) throw fail(404, 'No avatar picture: save a square portrait as ' + path.relative(ROOT, LEMON_IMAGE));
   const now = await googleNow();
   const room = 'ayesha-' + crypto.randomBytes(6).toString('hex');
   const me = 'ayesha', avatar = 'lemonslice-avatar-agent';
@@ -292,22 +181,16 @@ async function lemonSession() {
     properties: { livekit_url: LIVEKIT_URL, livekit_token: livekitToken({ identity: avatar, room, now, kind: 'agent', attributes: { 'lk.publish_on_behalf': me } }) },
     audio_sample_rate: 24000, aspect_ratio: '1x1', simulcast: true, idle_timeout: 120,
     agent_prompt: LEMON_CALM_PROMPT,
-    agent_idle_prompt: 'a friendly bank officer listening attentively, hands resting together, still'
+    agent_idle_prompt: LEMON_IDLE_PROMPT
   };
   // LEMONSLICE_MODEL=cwm-1 is the model with hand gestures and named actions.
   if (process.env.LEMONSLICE_MODEL) payload.model = process.env.LEMONSLICE_MODEL;
   if (payload.model === 'cwm-1') { delete payload.agent_prompt; delete payload.agent_idle_prompt; payload.action_engine = 'natural'; }
   const headers = { 'x-api-key': LEMON_KEY };
-  let body;
-  if (agentId) {
-    headers['content-type'] = 'application/json';
-    body = JSON.stringify({ ...payload, agent_id: agentId });
-  } else {                                               // upload the picture; keep our framing as it is
-    body = new FormData();
-    const type = /\.png$/i.test(LEMON_IMAGE) ? 'image/png' : 'image/jpeg';
-    body.append('image', new Blob([fs.readFileSync(LEMON_IMAGE)], { type }), path.basename(LEMON_IMAGE));
-    body.append('payload', JSON.stringify({ ...payload, edit_image: false }));
-  }
+  const body = new FormData();                           // upload the picture; keep our framing as it is
+  const type = /\.png$/i.test(LEMON_IMAGE) ? 'image/png' : 'image/jpeg';
+  body.append('image', new Blob([fs.readFileSync(LEMON_IMAGE)], { type }), path.basename(LEMON_IMAGE));
+  body.append('payload', JSON.stringify({ ...payload, edit_image: false }));
   // A dropped connection ("fetch failed": nothing came back) is tried once more after a second.
   const r = await fetch(LEMON_API, { method: 'POST', headers, body }).catch(async e => {
     console.warn('[lemonslice] could not reach LemonSlice (' + e.message + '), trying again');
@@ -319,7 +202,7 @@ async function lemonSession() {
   if (!r.ok) throw new Error('LemonSlice session failed (' + r.status + '): ' + JSON.stringify(j).slice(0, 300));
   lemonSessions.add(j.session_id);
   console.log('[lemonslice] session started', j.session_id);
-  return { url: LIVEKIT_URL, token: livekitToken({ identity: me, room, now, kind: 'agent' }), avatarIdentity: avatar, avatarId: agentId || 'lemonslice-image', provider: 'lemonslice', session: j.session_id };
+  return { url: LIVEKIT_URL, token: livekitToken({ identity: me, room, now, kind: 'agent' }), avatarIdentity: avatar, avatarId: 'lemonslice-image', provider: 'lemonslice', session: j.session_id };
 }
 
 // End a session as soon as the page is done with it, so it stops costing minutes.
@@ -335,17 +218,9 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
 });
 
 // ---- /api/understand: { system, prompt, schema } -> parsed JSON from the model
-const URDU_OF = new Map();            // Roman Urdu reply -> the same reply in Urdu script (Azure voice)
 async function understand({ system, prompt, schema }) {
   const t0 = Date.now();
-  const wantUrdu = TTS_PROVIDER === 'azure' && schema?.properties?.reply;
-  if (wantUrdu) {
-    schema = { ...schema, properties: { ...schema.properties, reply_urdu: { type: 'STRING' } } };
-    system += '\n\nAlso fill reply_urdu: if reply is in Roman Urdu, the same reply written in Urdu script (for a text-to-speech voice: write English words, brand names and abbreviations as they are pronounced in Urdu script, e.g. UBL = یو بی ایل, and numbers as Urdu words). If reply is English or empty, reply_urdu is empty.';
-  }
   const out = await understandCall({ system, prompt, schema });
-  if (wantUrdu && out.reply && out.reply_urdu) { URDU_OF.set(out.reply.trim(), out.reply_urdu.trim()); if (URDU_OF.size > 300) URDU_OF.delete(URDU_OF.keys().next().value); }
-  delete out.reply_urdu;
   console.log(`[timing] understand ${Date.now() - t0} ms`);
   return out;
 }
@@ -454,8 +329,7 @@ function markTooShort(text, persist) {
   try { fs.writeFileSync(SHORT_FILE, JSON.stringify(savedShort, null, 1)); } catch { /* memory is enough */ }
 }
 
-async function speak({ text, persist, background, lang }, res) {
-  if (TTS_PROVIDER === 'azure') return azureSpeak({ text, persist, lang }, res);
+async function speak({ text, persist, background }, res) {
   const t0 = Date.now(), w = res.write.bind(res);
   res.write = (...a) => { if (t0) console.log(`[timing] voice gemini first audio ${Date.now() - t0} ms, ${text.length} chars`); res.write = w; return w(...a); };
   if (tooShort.has(text)) return sendJson(res, 422, { error: 'Sentence too short to verify the voice' });
@@ -588,100 +462,6 @@ async function guardedStream(r, res, file, text, model) {
   return 'sent';
 }
 
-// ---- Azure Speech ----
-// Roman Urdu or English? (The page says which language she is speaking; for
-// background pre-generation it doesn't, so common Roman Urdu words decide.)
-const ROMAN_UR = new Set('hai hain hay aap ap apka apki apko kya kia main mein mai nahi nahin ke ki ka ko se par aur ya kar karein karna karte kijiye chahiye chahte chahenge hoga hogi ho raha rahi bata batayein shukriya theek bilkul jee ji abhi kaun kaise kitna kitni yeh woh wo hum humein liye sakti sakte saktay sakta zaroor naam mujhe meri mera'.split(' '));
-function isRomanUrdu(text) {
-  const w = text.toLowerCase().match(/[a-z]+/g) || [];
-  return w.length > 0 && w.filter(x => ROMAN_UR.has(x)).length / w.length >= 0.15;
-}
-// Urdu script for a Roman Urdu text: replies the model already wrote in both
-// scripts come from URDU_OF; anything else is converted once (one fast model
-// call) and remembered — standard sentences on disk.
-const SCRIPT_FILE = path.join(CACHE_DIR, 'urdu-script.json');
-const scriptCache = (() => { try { return JSON.parse(fs.readFileSync(SCRIPT_FILE, 'utf8')); } catch { return {}; } })();
-const scriptMem = new Map();
-async function urduScript(text, persist) {
-  let out = text, hit = false;
-  for (const [roman, urdu] of URDU_OF) if (out.includes(roman)) { out = out.replace(roman, ' ' + urdu + ' '); hit = true; }
-  if (!/[a-z]{2}/i.test(out.replace(/\b(UBL|ATM|CNIC|SMS|OTP|PKR|IBFT)\b/g, ''))) return { text: out, ms: 0 };
-  const key = text;
-  const known = scriptCache[key] || scriptMem.get(key);
-  if (known && !hit) return { text: known, ms: 0 };
-  const t0 = Date.now();
-  const r = await fetch(GEMINI + NLU_MODEL + ':generateContent', {
-    method: 'POST', headers: { 'x-goog-api-key': API_KEY, 'content-type': 'application/json' },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: 'Rewrite the text in Urdu script for a text-to-speech voice. Roman Urdu becomes Urdu script; parts already in Urdu script stay as they are; English words, brand names and abbreviations are written as pronounced in Urdu script (UBL = یو بی ایل); numbers as Urdu words; phone numbers digit by digit in Urdu words. Keep the meaning and the punctuation. Output only the rewritten text.' }] },
-      contents: [{ role: 'user', parts: [{ text: out }] }],
-      generationConfig: { temperature: 0 }
-    })
-  });
-  const j = await r.json();
-  if (!r.ok) throw new Error(j.error?.message || `Urdu script error ${r.status}`);
-  const urdu = (j.candidates?.[0]?.content?.parts?.[0]?.text || '').trim() || out;
-  if (!hit) {
-    if (persist) { scriptCache[key] = urdu; try { fs.writeFileSync(SCRIPT_FILE, JSON.stringify(scriptCache, null, 1)); } catch { } }
-    else { scriptMem.set(key, urdu); if (scriptMem.size > 300) scriptMem.delete(scriptMem.keys().next().value); }
-  }
-  return { text: urdu, ms: Date.now() - t0 };
-}
-const xmlEsc = t => t.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }[c]));
-const https = require('node:https');
-const azAgent = new https.Agent({ keepAlive: true, maxSockets: 8 });   // one TLS handshake, reused
-let azBusyUntil = 0;
-async function azureSpeak({ text, persist, lang }, res) {
-  const t0 = Date.now();
-  text = text.trim();
-  if (!text) return sendJson(res, 400, { error: 'Nothing to say' });
-  const ur = lang ? lang === 'ur' : (/[؀-ۿ]/.test(text) || isRomanUrdu(text));
-  const voice = ur ? AZ_VOICE.ur : AZ_VOICE.en;
-  const file = persist ? path.join(CACHE_DIR, crypto.createHash('sha1').update('azure|' + voice + '|' + text).digest('hex') + '.pcm') : null;
-  if (file && fs.existsSync(file)) {
-    res.writeHead(200, { 'content-type': 'application/octet-stream', 'cache-control': 'no-store', 'x-voice': 'disk' });
-    return res.end(fs.readFileSync(file));
-  }
-  if (Date.now() < azBusyUntil) return sendJson(res, 503, { error: 'Voice is busy, try again shortly' });
-  const { text: say, ms: scriptMs } = ur ? await urduScript(text, persist) : { text, ms: 0 };
-  const ssml = `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="${voice.slice(0, 5)}"><voice name="${voice}">${xmlEsc(say)}</voice></speak>`;
-  const tReq = Date.now();
-  await new Promise((resolve, reject) => {
-    const rq = https.request({
-      host: AZ_REGION + '.tts.speech.microsoft.com', path: '/cognitiveservices/v1', method: 'POST', agent: azAgent,
-      headers: { 'Ocp-Apim-Subscription-Key': AZ_KEY, 'Content-Type': 'application/ssml+xml', 'X-Microsoft-OutputFormat': 'raw-24khz-16bit-mono-pcm', 'User-Agent': 'ayesha-demo' }
-    }, az => {
-      if (az.statusCode !== 200) {
-        let body = ''; az.on('data', d => body += d); az.on('end', () => {
-          if (az.statusCode === 429) azBusyUntil = Date.now() + 3000;
-          console.warn(`[voice] azure ${az.statusCode}: ${body.slice(0, 200)}`);
-          sendJson(res, az.statusCode === 429 ? 503 : 502, { error: 'Voice error ' + az.statusCode }); resolve();
-        });
-        return;
-      }
-      res.writeHead(200, { 'content-type': 'application/octet-stream', 'cache-control': 'no-store' });
-      const parts = []; let first = 0, odd = null;
-      az.on('data', d => {
-        if (!first) first = Date.now();
-        if (odd) { d = Buffer.concat([odd, d]); odd = null; }
-        if (d.length % 2) { odd = d.subarray(d.length - 1); d = d.subarray(0, d.length - 1); }
-        parts.push(d); res.write(d);
-      });
-      az.on('end', () => {
-        res.end();
-        console.log(`[timing] voice azure ${ur ? 'ur' : 'en'} first audio ${first - t0} ms (urdu script ${scriptMs} ms, azure ${first - tReq} ms), all ${Date.now() - t0} ms, ${text.length} chars`);
-        const audio = Buffer.concat(parts);
-        if (file && audio.length > 4800) { fs.writeFileSync(file + '.tmp', audio); fs.renameSync(file + '.tmp', file); }
-        resolve();
-      });
-      az.on('error', reject);
-    });
-    rq.on('error', reject);
-    res.on('close', () => rq.destroy());
-    rq.end(ssml);
-  });
-}
-
 http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   if (gate(req, res, url)) return;                  // password page (when SITE_PASSWORD is set)
@@ -692,7 +472,7 @@ http.createServer(async (req, res) => {
       if (url.pathname === '/api/understand') return sendJson(res, 200, await understand(await readJson(req)));
       if (url.pathname === '/api/knowledge') return sendJson(res, 200, await knowledge(await readJson(req)));
       if (url.pathname === '/api/case') return sendJson(res, 200, saveCase(await readJson(req)));
-      if (url.pathname === '/api/bey') return sendJson(res, 200, await (AVATAR_PROVIDER === 'lemonslice' ? lemonSession() : beySession()));
+      if (url.pathname === '/api/bey') return sendJson(res, 200, await lemonSession());
       if (url.pathname === '/api/avatar-end') { await lemonEnd(String((await readJson(req)).session || '')); res.writeHead(204); return res.end(); }
       if (url.pathname === '/api/video-stats') {          // avatar video meter from the page, for diagnosis
         { const b = await readJson(req); console.log(new Date().toISOString().slice(11, 19), b.sync ? '[timing]' : '[video]', JSON.stringify(b)); }
@@ -700,7 +480,7 @@ http.createServer(async (req, res) => {
       }
       if (url.pathname === '/api/speak') {
         const b = await readJson(req);
-        return await speak({ text: String(b.text || '').slice(0, 1500), persist: !!b.persist, background: !!b.background, lang: b.lang === 'ur' || b.lang === 'en' ? b.lang : '' }, res);
+        return await speak({ text: String(b.text || '').slice(0, 1500), persist: !!b.persist, background: !!b.background }, res);
       }
       return sendJson(res, 404, { error: 'Unknown endpoint' });
     } catch (e) {
@@ -711,7 +491,7 @@ http.createServer(async (req, res) => {
   }
 
   // Lets the page know whether to connect the avatar early (AVATAR_PREWARM=off stops it).
-  if (url.pathname === '/api/avatar-info') return sendJson(res, 200, { prewarm: AVATAR_VIDEO && AVATAR_PROVIDER === 'lemonslice' && process.env.AVATAR_PREWARM !== 'off' });
+  if (url.pathname === '/api/avatar-info') return sendJson(res, 200, { prewarm: AVATAR_VIDEO && process.env.AVATAR_PREWARM !== 'off' });
   if (url.pathname === '/complaints') return casesPage(res);
   if (url.pathname === '/complaints.csv') return casesCsv(res);
   if (url.pathname === '/api/stt-status') return sendJson(res, 200, { up: await sttUp() });
@@ -726,4 +506,4 @@ http.createServer(async (req, res) => {
     res.writeHead(200, { 'content-type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream', 'cache-control': 'no-store' });
     res.end(data);
   });
-}).listen(PORT, () => console.log(`UBL demo running at http://localhost:${PORT}  (understand: ${NLU_MODEL}, voice: ${TTS_PROVIDER === 'azure' ? 'Azure ' + AZ_VOICE.ur + ' / ' + AZ_VOICE.en : VOICE + ' via ' + TTS_MODELS.length + ' TTS models'}, transcribe: Gemini 3.5 Transcribe via ${STT_URL}, knowledge base: ${kbLocal() ? 'local (kb/site.json)' : kbOn() ? 'on' : 'off'})`));
+}).listen(PORT, () => console.log(`UBL demo running at http://localhost:${PORT}  (understand: ${NLU_MODEL}, voice: ${VOICE} via ${TTS_MODELS.length} TTS models, transcribe: Gemini 3.5 Transcribe via ${STT_URL}, knowledge base: ${fs.existsSync(KB_LOCAL) ? 'kb/site.json' : 'missing, run node kb/build.js'})`));

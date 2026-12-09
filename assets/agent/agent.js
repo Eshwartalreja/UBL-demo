@@ -251,12 +251,33 @@ let audioCtx = null, outGain = null, voiceBus = null, outMeter = null, avatarBus
 // together with its lips (so they can't drift apart). The page's copy still
 // plays, silently, so the page knows when she is talking. ?voice=page = old way.
 const AVATAR_VOICE = new URLSearchParams(location.search).get('voice') !== 'page';
+// The avatar's sound plays straight from its own <audio> element, which the browser
+// keeps in step with the <video>: lips and voice leave the same receiver together.
+// (It used to go through the page's audio engine and the echo-cancelling loop below,
+// which re-encodes and buffers it, so her voice came a little after her lips.)
+// Chrome's echo canceller already covers WebRTC sound played from an element.
+// The page still gets a silent copy of it, to know how loud she is in the speakers.
+// ?voice=loop: the old route, for comparison.
+const AVATAR_DIRECT = new URLSearchParams(location.search).get('voice') !== 'loop';
 const avatarVoice = () => AVATAR_VOICE && bey.active && bey.meter && !sync.localNow;
+let avatarVolume = 0, volumeTimer = 0;
+function setAvatarVolume(v) {                      // a short fade, like the gain ramps (no click)
+  clearInterval(volumeTimer);
+  const el = ui.faceAudio, from = avatarVolume, t0 = performance.now();
+  avatarVolume = v;
+  if (v > 0 && el.muted) { el.volume = 0; el.muted = false; }
+  volumeTimer = setInterval(() => {
+    const k = Math.min(1, (performance.now() - t0) / 90);
+    el.volume = Math.max(0, Math.min(1, from + (v - from) * k));
+    if (k === 1) clearInterval(volumeTimer);
+  }, 15);
+}
 function setVoiceLevels(ducked = false) {
   if (!audioCtx) return;
   const t = audioCtx.currentTime, level = ducked ? 0.06 : 1;
   voiceBus?.gain.setTargetAtTime(avatarVoice() ? 0 : level, t, 0.03);
   avatarBus?.gain.setTargetAtTime(avatarVoice() ? level : 0, t, 0.03);
+  if (AVATAR_DIRECT) setAvatarVolume(avatarVoice() && !muted ? level : 0);
 }
 function audio() {
   if (!audioCtx) {
@@ -405,7 +426,8 @@ function startBey() {
           }
           else {
             track.attach(ui.faceAudio);
-            ui.faceAudio.muted = true;                     // lip-sync only: her voice plays from the page
+            ui.faceAudio.muted = true;                     // silent until she speaks through it (setVoiceLevels)
+            avatarVolume = 0;
             watchAvatarSound(track);
           }
         });
@@ -443,7 +465,7 @@ function startBey() {
       fetch('/api/video-stats', { method: 'POST', body: JSON.stringify({ connect: times }) }).catch(() => { });
       if (!conv.active && !bey.prewarm) { await room.disconnect(); endAvatarSession(); return false; }   // closed while it was connecting: no session left running
       Object.assign(bey, { room, avatar: avatarIdentity, avatarId, ready: true, talking: false, writer: null, chain: Promise.resolve(), sentUntil: 0 });
-      ui.faceAudio.muted = true;                       // her voice plays from the page; the avatar only moves her lips
+      if (!AVATAR_DIRECT) ui.faceAudio.muted = true;   // old route: her voice plays from the page
       if (!speaking()) faceOn();                      // otherwise at the start of her next sentence (see say())
       return true;
     } catch (e) {
@@ -486,6 +508,7 @@ function watchVideo(track, room, pub) {
     if (bey.room !== room) return clearInterval(timer);
     try {
       const report = await track.getRTCStatsReport();
+      const voice = await voicePath();
       report?.forEach(s => {
         if (s.type !== 'inbound-rtp' || s.kind !== 'video') return;
         const dt = prev ? (s.timestamp - prev.timestamp) / 1000 : 0;
@@ -521,6 +544,7 @@ function watchVideo(track, room, pub) {
           console.warn('[ayesha] avatar video: uneven frames, playback buffer raised to ' + PLAYOUT.high + ' s');
         }
         stats.playoutS = buffer;
+        stats.voice = voice;
         prev = s;
         window.ayeshaVideoStats = stats;
         console.info('[ayesha] avatar video', JSON.stringify(stats));
@@ -530,6 +554,27 @@ function watchVideo(track, room, pub) {
       });
     } catch { }
   }, 5000);
+}
+
+// Lip sync, measured: how long the avatar's sound waits in its buffer next to the
+// video's (the browser keeps these two equal), and the extra time her voice spends
+// in the echo-cancelling loop when it goes that way (?voice=loop). behindLipsMs is
+// how far her voice trails her lips; under ~45 ms nobody can see it.
+async function voicePath() {
+  const buf = async (getStats, kind) => {
+    let ms = null;
+    (await getStats())?.forEach(x => { if (x.type === 'inbound-rtp' && x.kind === kind && x.jitterBufferEmittedCount) ms = Math.round(1000 * x.jitterBufferDelay / x.jitterBufferEmittedCount); });
+    return ms;
+  };
+  try {
+    const sound = (bey.tracks || []).find(t => t.kind === 'audio' && t.mediaStreamTrack?.readyState === 'live');
+    const out = { path: AVATAR_DIRECT ? 'direct' : 'loop', avatarSoundBufMs: sound ? await buf(() => sound.getRTCStatsReport(), 'audio') : null };
+    if (!AVATAR_DIRECT) {
+      out.loopBufMs = echoLoop ? await buf(() => echoLoop.b.getStats(), 'audio') : null;
+      out.behindLipsMs = out.loopBufMs == null ? null : out.loopBufMs + 20 + Math.round(1000 * (audioCtx?.baseLatency || 0));   // + one 20 ms voice frame + the engine's own step
+    } else out.behindLipsMs = 0;
+    return out;
+  } catch { return null; }
 }
 
 // Some avatar services keep billing until told to stop.
@@ -600,7 +645,9 @@ function watchAvatarSound(track) {
     avatarBus = ctx.createGain();                    // her voice from the avatar, in step with its lips
     avatarBus.gain.value = 0;
     src.connect(avatarBus);
-    avatarBus.connect(outGain);                       // → speakers, via the echo-cancelled loop
+    // Direct: the copy only feeds the meter (how loud she is); the element plays her.
+    // Loop: the copy is what is heard, through the echo-cancelled loop.
+    avatarBus.connect(AVATAR_DIRECT ? outMeter : outGain);
     let on = false, quiet = 0;
     avatarMeter = setInterval(() => {
       node.getFloatTimeDomainData(buf);
@@ -668,7 +715,6 @@ function connectFace(retry = true) {
     return ok;
   });
 }
-const faceActive = () => bey.active;
 
 /* ======================== Audio output ======================== */
 // Her voice always plays from this page — with or without the avatar. The
@@ -816,6 +862,7 @@ let muted = false;
 ui.spk.onclick = () => {
   muted = !muted;
   if (outGain) outGain.gain.value = muted ? 0 : 1;
+  setVoiceLevels(ducking);
   ui.spk.innerHTML = muted ? ICON.speakerOff : ICON.speaker;
   ui.spk.classList.toggle('off', muted);
 };
@@ -1186,11 +1233,11 @@ Write every reply in the customer's language: English, or Roman Urdu (Urdu in En
 Accounts that can be opened online here: asaan = UBL Asaan Digital Account (PKR account opened fully digitally with just a CNIC); freelancer = UBL Freelancer Account (for freelancers' financial and lifestyle needs); roshan = UBL Roshan Digital Account (multi-currency, for Pakistanis living or holding assets abroad, investment opportunities in Pakistan); urooj = UBL Urooj Account (designed around the banking and lifestyle needs of women); mukammal = UBL Digital Mukammal Account (full-featured everyday account, no limits, cheque book and premium card). Opening online takes under 10 minutes and includes a free debit card.
 intent:
 - "open_account": they want to open / apply for an account now (e.g. "I want to open an account", "account kholna hai", "sign me up for Urooj"). account = the account they named or clearly described, else "unknown". reply = empty.
-- "question": they ask about UBL, its products, services, charges or banking in general. reply = a short, friendly, spoken answer (1-3 full sentences, plain text, no markdown, lists or URLs). Base it on the UBL KNOWLEDGE passages when they cover the question: use their facts and figures exactly, and never add facts or numbers that are not in them. If the passages don't cover a specific detail (a fee, rate, limit, document), say you don't have that detail right now and offer to arrange a call from the UBL helpline team (or they can call 111-825-888); never invent numbers. Where it fits, offer to open an account. For anything outside banking, politely say you can help with UBL banking.
+- "question": they ask about UBL, its products, services, charges or banking in general. reply = a short, friendly, spoken answer (1-3 full sentences, plain text, no markdown, lists or URLs). Base it on the UBL KNOWLEDGE passages when they cover the question: use their facts and figures exactly, and never add facts or numbers that are not in them. If the passages don't cover a specific detail (a fee, rate, limit, document), say you don't have that detail right now and offer to arrange a call from the UBL helpline team (or they can call 111-825-888); never invent numbers. Just answer what they asked: do not add offers or questions such as "Would you like to open an account?" or "Can I help you with anything else?". The customer will ask to open an account when they want to; mention it only if they ask how to open one or which account suits them. For anything outside banking, politely say you can help with UBL banking.
 - "complaint": they want to complain or report a problem with UBL's service, a card, a transaction, charges, the app or a branch (e.g. "complaint karni hai", "my card was charged twice", "ATM ne paise nahi diye"). reply = empty.
 - "apply_card": they want to apply for / get a debit card or credit card now (e.g. "I want a credit card", "card apply karna hai", "mujhe naya debit card chahiye"). Not a complaint about an existing card. reply = empty.
 - "callback": they want someone from UBL / the helpline to call them (e.g. "mujhe call karwa dein", "can someone call me back", or "yes" when Ayesha just offered a call). reply = empty.
-- "other": greetings, small talk, thanks, unclear speech. reply = one short friendly sentence that invites them to ask about accounts or open one.
+- "other": greetings, small talk, thanks, unclear speech. reply = one short friendly sentence that answers it naturally (return a greeting, say you're welcome, or ask them to repeat if it was unclear). Do not suggest opening an account.
 urgent = true only for a complaint about a lost or stolen card, a transaction they did not make, or fraud; otherwise false.`;
 
 // The bank's own documents (the UBL bot's knowledge base) for this question.

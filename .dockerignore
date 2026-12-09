@@ -9,7 +9,5 @@ history.md
 *Chat History.md
 .DS_Store
 transcriber/whisper
-transcriber/gemini/testsets
-transcriber/gemini/results
 __pycache__
 cases-data

@@ -219,7 +219,6 @@ function renderQuestion(step, q) {
   else if (q.type === 'upload') body = renderUpload(q);
   else if (q.type === 'review') body = renderReview();
 
-  const isLast = state.step === STEPS.length - 1;
   const nextLabel = q.type === 'review' ? 'Submit Application' : (state.q === total - 1 && step.key === 'preferences' ? 'Continue' : 'Next');
 
   screen.innerHTML = `

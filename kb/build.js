@@ -1,7 +1,7 @@
 /* ===========================================================
    Ayesha's local knowledge base: everything the demo website itself says,
    gathered from its own files into kb/site.json (one passage per topic).
-   The server searches it for her home-page answers (KB_SOURCE=local in .env).
+   The server searches it for her home-page answers (POST /api/knowledge).
 
    Run again whenever the website's content changes:
      node kb/build.js

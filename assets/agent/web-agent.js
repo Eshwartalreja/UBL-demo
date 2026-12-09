@@ -364,7 +364,7 @@ async function fillBox(el, value) {
 }
 
 export const Web = {
-  attach, fillBox: hands(fillBox), pressBox: hands(click), get page() { return W; },
-  read, elementOf, pointAt, show, hide, isActing,
+  attach, fillBox: hands(fillBox), pressBox: hands(click),
+  read, pointAt, show, hide, isActing,
   choose: hands(choose), type: hands(type), tick: hands(tick), next: hands(next), back: hands(back), edit: hands(edit)
 };
